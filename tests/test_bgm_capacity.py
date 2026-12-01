@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import ub_audio as UA
 import ub_bgm_capacity as BC
 import ub_chart as UC
+import ub_sequence_capacity as SC
 import ub_updater as UU
 
 
@@ -20,12 +21,12 @@ SONG = 'data/ifs_pack/d1234567/12345678_msc.ifs'
 CHART = b'chart data that must survive'
 
 
-def song_bytes(bgm):
+def song_bytes(bgm, chart=CHART):
     from lxml import etree
 
     root = etree.Element('imgfs')
     blob = bytearray()
-    for name, content in [('bgm_Ebin', bgm), ('bsc_Eeve', CHART)]:
+    for name, content in [('bgm_Ebin', bgm), ('bsc_Eeve', chart)]:
         node = etree.SubElement(root, name, __type='2s32')
         node.text = '%d %d' % (len(blob), len(content))
         blob += content
@@ -141,6 +142,23 @@ class AudioUpdate(unittest.TestCase):
         self.write(self.pack, SONG, song_bytes(UA.build_bmp(b'', 6000, adpcm=b'\x80' * 6000)))
         with self.assertRaisesRegex(ValueError, '无法核验'):
             self.apply()
+        self.assertFalse((self.game / SONG).exists())
+
+    def test_long_chart_expands_its_own_module_and_rolls_back(self):
+        seq = self.write(self.game, 'sequence.dll', b'stock sequence')
+        chart = b'         0,measure ,        0\n' * 2450
+        song = song_bytes(b'preview', chart)
+        self.write(self.pack, SONG, song)
+        with patch.object(SC, 'expand', return_value=b'expanded sequence') as expand:
+            result = self.apply()
+        expand.assert_called_once_with(b'stock sequence', len(chart))
+        self.assertEqual(result['chart_capacity']['expanded'], ['sequence.dll'])
+        self.assertEqual(result['audio_capacity']['expanded'], [])
+        self.assertEqual((self.game / SONG).read_bytes(), song)
+        self.assertEqual(seq.read_bytes(), b'expanded sequence')
+        with patch.dict(os.environ, {'UB_GAME': str(self.game)}):
+            UU.do_rollback(str(self.work), stamp=Path(result['backup_dir']).name)
+        self.assertEqual(seq.read_bytes(), b'stock sequence')
         self.assertFalse((self.game / SONG).exists())
 
 

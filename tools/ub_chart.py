@@ -103,6 +103,31 @@ def fix_name(n: str) -> str:
     return out
 
 
+def largest_chart_bytes(path) -> int:
+    """Get the largest EVE member from an IFS manifest without reading its audio."""
+    if KBinXML is None:
+        raise RuntimeError("缺少 kbinxml 库，请先执行: pip install ifstools")
+    with open(path, "rb") as stream:
+        head = stream.read(HEADER_SIZE)
+        if len(head) != HEADER_SIZE or struct.unpack_from(">I", head)[0] != SIG:
+            raise ValueError("IFS 文件头无效")
+        manifest_end = struct.unpack_from(">I", head, 0x10)[0]
+        file_size = os.fstat(stream.fileno()).st_size
+        if not HEADER_SIZE < manifest_end <= file_size:
+            raise ValueError("IFS 清单大小越界")
+        root = KBinXML(stream.read(manifest_end - HEADER_SIZE)).xml_doc
+    if root.tag != "imgfs":
+        raise ValueError("IFS 清单根节点无效")
+    sizes = []
+    for node in root.iter():
+        if node.get("__type") in ("2s32", "3s32") and fix_name(node.tag).lower().endswith(".eve"):
+            offset, size, *_ = map(int, (node.text or "").split())
+            if offset < 0 or size < 0 or manifest_end + offset + size > file_size:
+                raise ValueError("IFS 谱面成员越界")
+            sizes.append(size)
+    return max(sizes, default=0)
+
+
 # ----------------------------------------------------------------------------
 # 小节/拍 -> 分数拍
 # ----------------------------------------------------------------------------

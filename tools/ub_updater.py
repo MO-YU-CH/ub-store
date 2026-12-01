@@ -32,6 +32,8 @@ from pathlib import Path
 
 import ub_atlas_capacity as AC
 import ub_bgm_capacity as BC
+from ub_chart import largest_chart_bytes
+import ub_sequence_capacity as SC
 
 # ---------------------------------------------------------------- 删除标记规则
 MSC_MAX_STUB = 1024      # *_msc.ifs 小于此值视为空桩（实测 144B）
@@ -368,44 +370,65 @@ def _plan_atlas_capacity(game_dir, updates, engine_override=None):
             'expanded': patched is not None}, patched
 
 
-def _prepare_audio_capacity(game_dir, updates, stage, on_compression=None):
+def _prepare_song_capacity(game_dir, updates, stage, on_compression=None):
     future = {rel.lower().replace('\\', '/'): (rel, size, source) for rel, size, source in updates}
-    replacements, compressed, expanded, songs = {}, [], [], []
-    required = 0
+    replacements = {}
+    audio = {'required': 0, 'expanded': [], 'compressed': [], 'songs': []}
+    charts = {'required': 0, 'expanded': [], 'songs': []}
     for rel, size, source in updates:
         if classify(rel, size) != 'msc':
             continue
-        peak, report, target = BC.prepare_song(Path(source), rel, stage / rel if stage else None,
-                                               on_compression)
-        required = max(required, peak)
-        compressed.extend(report)
+        path = Path(source)
+        if path.stat().st_size > SC.STOCK_LIMIT:
+            try:
+                chart_size = largest_chart_bytes(path)
+            except (RuntimeError, ValueError) as exc:
+                raise ValueError('无法核对 %s 的谱面大小。%s' % (rel, exc)) from exc
+            if chart_size > SC.EXPANDED_LIMIT:
+                raise ValueError('%s 内的谱面为 %d 字节，超过 %d 字节上限。'
+                                 % (rel, chart_size, SC.EXPANDED_LIMIT))
+            charts['required'] = max(charts['required'], chart_size)
+            if chart_size > SC.STOCK_LIMIT:
+                charts['songs'].append(rel)
+        peak, report, target = BC.prepare_song(path, rel, stage / rel if stage else None,
+                                              on_compression)
+        audio['required'] = max(audio['required'], peak)
+        audio['compressed'].extend(report)
         if peak > BC.STOCK_LIMIT or report:
-            songs.append(rel)
+            audio['songs'].append(rel)
         if target is not None:
             replacements[rel] = (rel, target.stat().st_size, str(target))
 
-    result = {'required': required, 'expanded': expanded, 'compressed': compressed, 'songs': songs}
-    if required <= BC.STOCK_LIMIT and not any(rel in future for rel in BC.SOUND_PATHS):
-        return result, replacements
-    if required > BC.STOCK_LIMIT and game_dir is None:
-        raise ValueError('此包需要扩充游戏音频容量。请指定游戏目录后再生成更新包。')
+    for report, module, paths in ((audio, BC, BC.SOUND_PATHS), (charts, SC, SC.SEQUENCE_PATHS)):
+        dlls = _expand_package_modules(game_dir, future, stage, report['required'], module, paths)
+        report['expanded'] = list(dlls)
+        replacements.update(dlls)
+    return audio, charts, replacements
 
-    originals = {rel: Path(game_dir) / rel for rel in BC.SOUND_PATHS if game_dir}
-    retained = any(path.is_file() and BC.capacity(path.read_bytes()) == BC.EXPANDED_LIMIT
+
+def _expand_package_modules(game_dir, future, stage, required, module, paths):
+    replacements = {}
+    if required <= module.STOCK_LIMIT and not any(rel in future for rel in paths):
+        return replacements
+    if required > module.STOCK_LIMIT and game_dir is None:
+        raise ValueError('此包需要扩充 %s。请指定游戏目录后再生成更新包。' % paths[0])
+
+    originals = {rel: Path(game_dir) / rel for rel in paths if game_dir}
+    retained = any(path.is_file() and module.capacity(path.read_bytes()) == module.EXPANDED_LIMIT
                    for path in originals.values())
     available = False
-    for rel in BC.SOUND_PATHS:
+    for rel in paths:
         original = originals.get(rel)
         source = future.get(rel)
         if source is None and (original is None or not original.is_file()):
             continue
         available = True
-        need = max(required, BC.EXPANDED_LIMIT if source is not None and retained else 0)
-        if need <= BC.STOCK_LIMIT:
+        need = max(required, module.EXPANDED_LIMIT if source is not None and retained else 0)
+        if need <= module.STOCK_LIMIT:
             continue
         name, _, file = source or (rel, 0, str(original))
         try:
-            patched = BC.expand(Path(file).read_bytes(), need)
+            patched = module.expand(Path(file).read_bytes(), need)
         except ValueError as exc:
             raise ValueError('%s。%s' % (name, exc)) from exc
         if patched is not None:
@@ -414,11 +437,10 @@ def _prepare_audio_capacity(game_dir, updates, stage, on_compression=None):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(patched)
             replacements[name] = (name, len(patched), str(target))
-            expanded.append(name)
 
-    if required > BC.STOCK_LIMIT and not available:
-        raise ValueError('此包需要扩充游戏音频容量，但找不到 sound.dll。')
-    return result, replacements
+    if required > module.STOCK_LIMIT and not available:
+        raise ValueError('此包需要扩充容量，但找不到 %s。' % paths[0])
+    return replacements
 
 
 def _with_replacements(updates, replacements):
@@ -519,12 +541,15 @@ def _apply_package_plan(pack_path, game_dir, dry_run, workdir, backup_root, plan
         if capacity['expanded']:
             print('  纹理表自动扩容：%d → %d'
                   % (capacity['before'], capacity['after']))
-    audio, replacements = _prepare_audio_capacity(
+    audio, charts, replacements = _prepare_song_capacity(
         game_dir, plan['apply'], None if dry_run else stage,
         lambda rel, name, size: _report_audio_compression(rel, name, size, notify))
     plan['audio_capacity'] = audio
+    plan['chart_capacity'] = charts
     if audio['expanded']:
         print('  音频容量自动扩充：7.5 → 20 MiB（%s）' % ', '.join(audio['expanded']))
+    if charts['expanded']:
+        print('  谱面读取容量自动扩充：%d → %d 字节。' % (SC.STOCK_LIMIT, SC.EXPANDED_LIMIT))
     for item in audio['compressed']:
         if item['after'] is not None:
             print('  已压缩 %s / %s：%.2f → %.2f MiB'
@@ -567,16 +592,18 @@ def _apply_package_plan(pack_path, game_dir, dry_run, workdir, backup_root, plan
     backed_up = set(plan['backup'])
     added_atlases = {rel: _file_sha256(os.path.join(game_dir, rel.replace('/', os.sep)))
                      for rel, _, _ in plan['apply'] if _atlas_input(rel) and rel not in backed_up}
-    audio_files = set(audio['songs'])
-    added_audio = {rel: _file_sha256(Path(game_dir) / rel) for rel, _, _ in plan['apply']
-                   if rel not in backed_up and (rel in audio_files or rel.lower() in BC.SOUND_PATHS)}
+    song_resources = set(audio['songs'] + charts['songs'])
+    module_paths = BC.SOUND_PATHS + SC.SEQUENCE_PATHS
+    added_songs = {rel: _file_sha256(Path(game_dir) / rel) for rel, _, _ in plan['apply']
+                   if rel not in backed_up and (rel in song_resources or rel.lower() in module_paths)}
     print('\n  已写入 %d 个文件，被覆盖的原件备份在 %s' % (len(plan['apply']), backup_root))
     with open(os.path.join(workdir, 'last_apply_%s.json' % stamp), 'w', encoding='utf-8') as f:
         json.dump({'pack': pack_path, 'game': game_dir, 'stamp': stamp,
                    'applied': [a for a, _, _ in plan['apply']],
                    'skipped_markers': [a for a, _ in plan['skip_marker']],
                    'backed_up': plan['backup'], 'atlas_capacity': capacity, 'audio_capacity': audio,
-                   'added_atlas_files': added_atlases, 'added_audio_files': added_audio},
+                   'chart_capacity': charts, 'added_atlas_files': added_atlases,
+                   'added_song_files': added_songs},
                   f, ensure_ascii=False, indent=1)
     return plan
 
@@ -714,7 +741,7 @@ def do_build(pack_path, game_dir=None, out_root=None, workdir=None):
 
     copied = 0
     with tempfile.TemporaryDirectory(prefix='update-', dir=workdir) as staging:
-        audio, replacements = _prepare_audio_capacity(
+        audio, charts, replacements = _prepare_song_capacity(
             game_dir, updates, Path(staging),
             lambda rel, name, size: _report_audio_compression(rel, name, size, None))
         for rel, _, source in _with_replacements(updates, replacements):
@@ -722,8 +749,10 @@ def do_build(pack_path, game_dir=None, out_root=None, workdir=None):
             if low in ('data/music_info/music_info.xml',
                        'data/d3/package/alldata.bin', 'data/d3/package/allomni.bin'):
                 continue                       # 由曲表和包表合并统一产出
-            if (low.startswith('modules/') and low.endswith('.dll') and rel not in audio['expanded']
-                    and not (low in BC.SOUND_PATHS and audio['required'] > BC.STOCK_LIMIT)):
+            capacity_module = (rel in audio['expanded'] + charts['expanded']
+                               or (low in BC.SOUND_PATHS and audio['required'] > BC.STOCK_LIMIT)
+                               or (low in SC.SEQUENCE_PATHS and charts['required'] > SC.STOCK_LIMIT))
+            if low.startswith('modules/') and low.endswith('.dll') and not capacity_module:
                 dest = os.path.join(out_dir, '_manual', os.path.basename(rel) + '.new')
             else:
                 dest = os.path.join(out_dir, rel.replace('/', os.sep))
@@ -740,6 +769,8 @@ def do_build(pack_path, game_dir=None, out_root=None, workdir=None):
                 % (copied, len(removed), note))
         if audio['expanded']:
             f.write('\n音频容量已扩充到 20 MiB（%s）\n' % ', '.join(audio['expanded']))
+        if charts['expanded']:
+            f.write('\n谱面读取容量已扩充到 %d 字节。\n' % SC.EXPANDED_LIMIT)
         for item in audio['compressed']:
             f.write('已压缩 %s / %s：%.2f → %.2f MiB\n'
                     % (item['rel'], item['member'], item['before'] / BC.MIB, item['after'] / BC.MIB))
@@ -1072,18 +1103,18 @@ def do_rollback(workdir, stamp=None, list_only=False):
     if receipt.is_file():
         info = json.loads(receipt.read_text(encoding='utf-8'))
         added_atlases = info.get('added_atlas_files') or {}
-        added_audio = info.get('added_audio_files') or {}
-        if (added_atlases or added_audio) and Path(info['game']).resolve() != Path(game).resolve():
+        added_songs = info.get('added_song_files') or {}
+        if (added_atlases or added_songs) and Path(info['game']).resolve() != Path(game).resolve():
             raise ValueError('此批次属于另一个游戏目录：%s' % info['game'])
         for rel in added_atlases:
             if not _atlas_input(rel):
                 raise ValueError('备份记录中的图集路径无效：%s' % rel)
-        for rel in added_audio:
-            if rel.lower() not in BC.SOUND_PATHS and not rel.lower().endswith('_msc.ifs'):
-                raise ValueError('备份记录中的音频路径无效：%s' % rel)
+        for rel in added_songs:
+            if rel.lower() not in (BC.SOUND_PATHS + SC.SEQUENCE_PATHS) and not rel.lower().endswith('_msc.ifs'):
+                raise ValueError('备份记录中的歌曲资源路径无效：%s' % rel)
         remove = []
         root = Path(game).resolve()
-        for rel, digest in {**added_atlases, **added_audio}.items():
+        for rel, digest in {**added_atlases, **added_songs}.items():
             path = Path(game) / rel
             if root not in path.resolve().parents:
                 raise ValueError('备份记录中的路径超出游戏目录：%s' % rel)

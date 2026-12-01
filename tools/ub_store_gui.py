@@ -2035,7 +2035,7 @@ class StoreGUI:
                    "  普通文件：%d\n"
                    "  谱面：%d\n"
                    "  贴图：%d\n"
-                   "\n安装前会核对分组图集和背景音乐容量，必要时自动扩容。\n"
+                   "\n安装前会核对分组图集、谱面和背景音乐容量，必要时自动扩容。\n"
                    "超过 20 MiB 的音频会自动压缩。\n"
                    % (os.path.basename(pack_path), scan.get("entries", 0),
                       scan.get("normal_files", 0), scan.get("charts", 0),
@@ -2060,7 +2060,7 @@ class StoreGUI:
                     return
                 allow_delete = False
 
-            self.set_status("正在应用更新包（已备份）…")
+            self.set_status("正在检查和应用更新包…")
 
             def notify_audio(rel, name, size):
                 text = "%s 的 %s 为 %.2f MiB，超过 20 MiB，正在自动压缩…" % (
@@ -2088,6 +2088,8 @@ class StoreGUI:
                 audio = plan.get("audio_capacity") or {}
                 if audio.get("expanded"):
                     extra += "\n\n背景音乐上限已自动扩充到 20 MiB。"
+                if (plan.get("chart_capacity") or {}).get("expanded"):
+                    extra += "\n\n已自动扩充谱面读入缓冲区。"
                 compressed = audio.get("compressed") or []
                 if compressed:
                     lines = ["%s / %s  %.2f → %.2f MiB" % (
