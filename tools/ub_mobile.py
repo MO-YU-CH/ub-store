@@ -4,14 +4,14 @@ from bisect import bisect_right
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from hashlib import sha256
-from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
 import shutil
 import tempfile
 from urllib.parse import parse_qs, urljoin, urlsplit
-from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 import ub_chart as charts
 
@@ -19,6 +19,8 @@ import ub_chart as charts
 LAB_SEARCH = 'https://p.eagate.573.jp/game/jubeat/lab/p/search.html'
 LAB_DETAIL = 'https://p.eagate.573.jp/game/jubeat/lab/p/fumen_detail.html'
 LAB_RANKING = 'https://p.eagate.573.jp/game/jubeat/lab/p/ranking.html'
+LAB_LOCAL_PROXY = 'http://127.0.0.1:10808'
+_LAB_SHARE_PATH = '/game/jubeat/lab/fumen.html'
 _EVENT = re.compile(rb'\s*[0-9]+\s*,\s*(?:END|MEASURE|HAKU|PLAY|LONG|TEMPO)\s*,\s*-?[0-9]+\s*')
 _CHART_LIMIT = 1 << 20
 _CATALOG_LIMIT = 4 << 20
@@ -62,7 +64,8 @@ def lab_page(value):
     if '://' in value:
         url = urlsplit(value)
         official = urlsplit(LAB_DETAIL)
-        if (url.scheme, url.netloc, url.path) != (official.scheme, official.netloc, official.path):
+        if ((url.scheme, url.netloc) != (official.scheme, official.netloc)
+                or url.path not in (official.path, _LAB_SHARE_PATH)):
             raise ValueError('请输入 jubeat Lab. 官方分享链接或谱面 ID。')
         value = parse_qs(url.query).get('sid', [''])[0]
     if re.fullmatch(r'[0-9]{8}', value) is None:
@@ -70,13 +73,14 @@ def lab_page(value):
     return LAB_DETAIL + '?sid=' + value
 
 
-def _read(source, limit, timeout=15):
+def _read(source, limit, timeout=15, opener=None):
     url = urlsplit(source)
     if url.scheme.lower() in ('http', 'https'):
         if url.scheme != 'https' or not url.hostname or url.username or url.password:
             raise ValueError('远程谱面和目录需要使用 HTTPS 文件地址。')
         request = Request(source, headers={'User-Agent': 'ub-store mobile chart import'})
-        with urlopen(request, timeout=timeout) as response:
+        open_url = opener.open if opener else urlopen
+        with open_url(request, timeout=timeout) as response:
             if urlsplit(response.geturl()).scheme != 'https':
                 raise ValueError('下载地址跳转到了非 HTTPS 页面。')
             data = response.read(limit + 1)
@@ -88,63 +92,85 @@ def _read(source, limit, timeout=15):
     return data
 
 
-class _LabLinks(HTMLParser):
+def _lab_nodes(node, name):
+    return node.xpath('.//*[contains(concat(" ", normalize-space(@class), " "), $name)]',
+                      name=' ' + name + ' ')
+
+
+def _lab_text(node, name):
+    matches = _lab_nodes(node, name)
+    return ' '.join(''.join(matches[0].itertext()).split()) if matches else ''
+
+
+def _lab_entry(node, lab_id):
+    title, _, artist = _lab_text(node, 'original_music_info').partition(' / ')
+    author = _lab_text(node, 'editor_name').partition('：')[2].strip()
+    label = _lab_text(node, 'fumen_name')
+    levels = _lab_nodes(node, 'level') or _lab_nodes(node, 'set_level')
+    images = [src for item in levels for src in item.xpath('self::img/@src | .//img/@src')]
+    level = re.search(r'/lv_(\d+(?:_\d+)?)\.gif$', images[0]) if images else None
+    return Entry('', title or label or ('Lab. ' + lab_id), artist.strip(' -'), author,
+                 level.group(1).replace('_', '.') if level else '', lab_id, chart_title=label)
+
+
+class LabClient:
+    """Read public Konami pages over the app proxy or the available default network."""
+
     def __init__(self):
-        super().__init__()
-        self.links = {}
-        self.chart_id = None
-        self.text = []
+        self.preferred_proxy = ''
 
-    def handle_starttag(self, tag, attrs):
-        if tag != 'a':
-            return
-        url = urljoin(LAB_RANKING, dict(attrs).get('href') or '')
-        self.chart_id = None
-        if urlsplit(url).path == urlsplit(LAB_DETAIL).path:
+    def _page(self, url, proxy):
+        from lxml import etree
+
+        proxy = (proxy or '').strip()
+        if proxy and urlsplit(proxy).scheme not in ('http', 'https'):
+            raise ValueError('Lab. 使用 HTTP/HTTPS 代理地址。')
+        routes = (proxy,) if proxy else tuple(dict.fromkeys((self.preferred_proxy, '', LAB_LOCAL_PROXY)))
+        for route in routes:
+            opener = build_opener(ProxyHandler({'https': route})) if route else None
             try:
-                self.chart_id = lab_page(url).rsplit('=', 1)[1]
-                self.text = []
-            except ValueError:
-                pass
+                data = _read(url, _CATALOG_LIMIT, timeout=10 if route else 5, opener=opener)
+            except HTTPError as exc:
+                raise RuntimeError('Konami 返回 HTTP %d。' % exc.code) from exc
+            except (URLError, TimeoutError, ConnectionError) as exc:
+                failure = exc
+                continue
+            if not proxy:
+                self.preferred_proxy = route
+            page = etree.HTML(data, parser=etree.HTMLParser(encoding='UTF-8', no_network=True))
+            if page is None:
+                raise ValueError('Konami 返回的页面为空。')
+            return page, bool(route)
+        raise ConnectionError('无法连接 Konami。请检查网络或更新器的 HTTP/HTTPS 代理设置。') from failure
 
-    def handle_data(self, data):
-        text = ' '.join(data.split())
-        if self.chart_id and text:
-            self.text.append(text)
+    def catalog(self, proxy=''):
+        page, proxied = self._page(LAB_RANKING, proxy)
+        rows = {}
+        for card in _lab_nodes(page, 'fumen_container'):
+            for link in card.xpath('.//a/@href'):
+                url = urljoin(LAB_RANKING, link)
+                if urlsplit(url).path != urlsplit(LAB_DETAIL).path:
+                    continue
+                try:
+                    lab_id = lab_page(url).rsplit('=', 1)[1]
+                except ValueError:
+                    continue
+                rows.setdefault(lab_id, _lab_entry(card, lab_id))
+                break
+        if not rows:
+            raise ValueError('Konami 榜单没有返回可识别的谱面。')
+        return list(rows.values()), proxied
 
-    def handle_endtag(self, tag):
-        if tag == 'a' and self.chart_id:
-            if len(self.text) >= len(self.links.get(self.chart_id, ())):
-                self.links[self.chart_id] = tuple(self.text)
-            self.chart_id = None
-
-
-def official_catalog():
-    """Read public chart links and visible metadata from the official ranking page."""
-    data = _read(LAB_RANKING, _CATALOG_LIMIT, timeout=6)
-    try:
-        html = data.decode('utf-8-sig')
-    except UnicodeDecodeError:
-        html = data.decode('cp932', errors='replace')
-    parser = _LabLinks()
-    parser.feed(html)
-    parser.close()
-    if not parser.links:
-        raise ValueError('官方榜单没有返回可识别的谱面链接。')
-    snapshot = {entry.lab_id: entry for entry in bundled_lab_entries()}
-    rows = []
-    for lab_id, words in parser.links.items():
-        song = next((word for word in words if ' / ' in word), '')
-        if not song and lab_id in snapshot:
-            rows.append(snapshot[lab_id])
-            continue
-        title, _, artist = song.partition(' / ')
-        author = next((word.split('：', 1)[1].strip() for word in words
-                       if word.startswith('作成者名：')), '')
-        label = words[0] if words and words[0] != song else ''
-        rows.append(Entry('', title or label or ('Lab. ' + lab_id), artist.strip(),
-                          author, '', lab_id, chart_title=label if title else ''))
-    return rows
+    def detail(self, value, proxy=''):
+        url = lab_page(value)
+        if url == LAB_SEARCH:
+            raise ValueError('请输入谱面 ID 或官方分享链接。')
+        lab_id = url.rsplit('=', 1)[1]
+        page, proxied = self._page(url, proxy)
+        cards = _lab_nodes(page, 'fumen_info')
+        if not cards or lab_id not in re.findall(r'[0-9]{8}', _lab_text(cards[0], 'seq_id')):
+            raise ValueError('Konami 没有返回该 ID 的公开谱面详情。')
+        return _lab_entry(cards[0], lab_id), proxied
 
 
 def _relative_file(base, name):

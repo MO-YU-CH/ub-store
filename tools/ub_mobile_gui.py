@@ -9,9 +9,12 @@ import ub_preview as preview
 
 
 class MobilePage:
-    def __init__(self, parent, root, runner, colors, cache, status, open_downloads):
+    def __init__(self, parent, root, runner, colors, cache, status, open_downloads,
+                 read_proxy, configure_proxy):
         self.root, self.runner, self.colors = root, runner, colors
         self.cache, self.status, self.open_downloads = cache, status, open_downloads
+        self.lab = mobile.LabClient()
+        self.read_proxy = read_proxy
         self.entries = []
         self.visible = []
         self.request = 0
@@ -30,6 +33,7 @@ class MobilePage:
         self.custom_pick = ttk.Button(modes, text='自定义来源', command=self._show_custom)
         self.custom_pick.pack(side='left', padx=6)
         ttk.Button(modes, text='官网完整搜索', command=lambda: self._official('')).pack(side='right')
+        ttk.Button(modes, text='代理设置', command=configure_proxy).pack(side='right', padx=6)
         self.refresh = ttk.Button(modes, text='刷新官方榜单', command=self.refresh_official)
         self.refresh.pack(side='right', padx=6)
 
@@ -121,22 +125,24 @@ class MobilePage:
         key = self.request
         self.refresh.configure(state='disabled')
         self.status('正在读取 Lab. 官方榜单…')
+        proxy = self.read_proxy()
 
-        def done(entries):
+        def done(result):
             if key == self.request:
+                entries, proxied = result
                 self.official_entries = entries
-                self.source_label = '官方在线榜单'
+                self.source_label = 'Konami 在线 · ' + ('代理' if proxied else '默认网络')
                 self.refresh.configure(state='normal')
                 self.entries = entries
                 self._render()
-                self.status('已刷新 Lab. 官方榜单')
+                self.status('已连接 Konami，读取 %d 份官方谱面' % len(entries))
 
-        def fail(_):
+        def fail(exc):
             if key == self.request:
                 self.refresh.configure(state='normal')
-                self.status('官方榜单暂不可用，当前显示已有目录')
+                self.status('%s 当前显示已有目录。' % exc)
 
-        self.runner.run(mobile.official_catalog, done, fail)
+        self.runner.run(lambda: self.lab.catalog(proxy), done, fail)
 
     def _choose_file(self):
         path = filedialog.askopenfilename(parent=self.root, title='选择已解码的移动端谱面或目录 JSON',
@@ -153,9 +159,33 @@ class MobilePage:
 
     def _official(self, value):
         try:
-            webbrowser.open(mobile.lab_page(value))
+            url = mobile.lab_page(value)
         except ValueError as exc:
             self._error(exc)
+            return
+        if url == mobile.LAB_SEARCH:
+            webbrowser.open(url)
+            return
+        proxy = self.read_proxy()
+        self.status('正在从 Konami 读取谱面详情…')
+
+        def done(result):
+            entry, _ = result
+            self.status('已从 Konami 读取谱面 %s' % entry.lab_id)
+            dialog = tk.Toplevel(self.root)
+            dialog.title('Konami 谱面详情')
+            dialog.transient(self.root)
+            content = ttk.Frame(dialog, padding=18)
+            content.pack(fill='both', expand=True)
+            ttk.Label(content, text=entry.title, style='Head.TLabel', wraplength=410).pack(anchor='w')
+            info = '\n'.join(filter(None, (entry.artist, entry.chart_title,
+                           '作者 ' + entry.author if entry.author else '',
+                           '难度 ' + entry.difficulty if entry.difficulty else '', 'Lab ID ' + entry.lab_id)))
+            ttk.Label(content, text=info, wraplength=410).pack(anchor='w', pady=12)
+            ttk.Button(content, text='在官网打开', command=lambda: webbrowser.open(url)).pack(side='left')
+            ttk.Button(content, text='关闭', command=dialog.destroy).pack(side='right', padx=(10, 0))
+
+        self.runner.run(lambda: self.lab.detail(value, proxy), done, self._error)
 
     def load(self):
         if self.official_mode:

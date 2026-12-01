@@ -741,7 +741,8 @@ class StoreGUI:
         self._build_browse(self.tab_browse)
         self.mobile_page = MobilePage(self.tab_mobile, self.root, self.async_, C, S.cache_dir,
                                       self.set_status,
-                                      lambda: self.notebook.select(self.tab_downloaded))
+                                      lambda: self.notebook.select(self.tab_downloaded),
+                                      lambda: self.cfg.get("proxy"), self.choose_proxy)
         self._build_downloaded(self.tab_downloaded)
         self._build_installed(self.tab_installed)
         self._build_account(self.tab_account)
@@ -2516,6 +2517,7 @@ class StoreGUI:
                "  · 留空 = 直连（默认，适用于无代理环境）\n"
                "  · 例：%s\n"
                "\n"
+               "Lab. 会使用此代理连接 Konami。留空时会尝试默认网络，连接失败再尝试本机 10808 端口。\n\n"
                "注意：国内私服 api.paimonnokoya.me 始终直连，不受此项影响。"
                % hint)
         val = simpledialog.askstring("网络代理设置", msg,
@@ -2534,8 +2536,9 @@ class StoreGUI:
             self.client.cfg = self.cfg
         except Exception:                                # noqa: BLE001
             pass
-        self.set_status("代理已%s"
-                        % ("关闭（直连）" if not val else "设为 %s" % val))
+        self.set_status("已保存网络代理设置" if val else "已恢复默认网络设置")
+        if self.mobile_page.activated and self.mobile_page.official_mode:
+            self.mobile_page.refresh_official()
 
     def choose_cache_dir(self):
         p = filedialog.askdirectory(title="选择下载缓存目录")

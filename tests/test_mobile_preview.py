@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import ub_chart as uc
@@ -92,18 +93,46 @@ class MobilePreviewTests(unittest.TestCase):
         self.assertTrue(all(not e.source for e in entries))
 
     def test_ranking_reads_only_official_detail_links(self):
-        page = '''<a href="https://example.test/game/jubeat/lab/p/fumen_detail.html?sid=52001234">Other</a>
-        <a href="./fumen_detail.html?sid=52001235"><b>EDIT 名</b>
-        <p>Chart Song / Composer</p><p>作成者名：Editor</p></a>
-        <a href="fumen_detail.html?sid=52001235"><img alt=""></a>
-        <a href="fumen_detail.html?sid=15462633"><img alt=""></a>'''.encode()
+        page = '''<div class="fumen_container">
+        <div class="fumen_name"><a href="https://example.test/game/jubeat/lab/p/fumen_detail.html?sid=52001234">Other</a></div></div>
+        <div class="fumen_container"><div class="right">
+        <div class="fumen_name"><a href="./fumen_detail.html?sid=52001235">EDIT 名</a></div>
+        <div class="original_music_info">Chart Song / Composer</div>
+        <div class="editor_name">作成者名：<a href="editor_detail.html?eid=ABC">Editor</a></div>
+        <img class="level" src="/game/jubeat/lab/p/images/ranking/lv_10.gif"></div></div>'''.encode()
         with patch.object(mobile, '_read', return_value=page) as fetch:
-            entries = mobile.official_catalog()
-        fetch.assert_called_once_with(mobile.LAB_RANKING, mobile._CATALOG_LIMIT, timeout=6)
-        self.assertEqual([e.lab_id for e in entries], ['52001235', '15462633'])
-        self.assertEqual((entries[0].title, entries[0].chart_title, entries[0].author),
-                         ('Chart Song', 'EDIT 名', 'Editor'))
-        self.assertEqual(entries[1].title, 'Snow Goose')
+            entries, proxied = mobile.LabClient().catalog()
+        fetch.assert_called_once_with(mobile.LAB_RANKING, mobile._CATALOG_LIMIT, timeout=5, opener=None)
+        entry, = entries
+        self.assertFalse(proxied)
+        self.assertEqual((entry.lab_id, entry.title, entry.chart_title, entry.author, entry.difficulty),
+                         ('52001235', 'Chart Song', 'EDIT 名', 'Editor', '10'))
+
+    def test_lab_reuses_proxy_after_transport_failure(self):
+        detail = '''<div class="fumen_info"><div class="fumen_name">EDIT</div>
+        <div class="seq_id">(譜面ID：15462633)</div>
+        <div class="original_music_info">Snow Goose / Mutsuhiko Izumi</div>
+        <div class="set_level"><img src="/lab/lv_10.gif"></div></div>'''.encode()
+        lab = mobile.LabClient()
+        with patch.object(mobile, '_read', side_effect=[URLError('unreachable'), detail, detail]) as read:
+            entry, proxied = lab.detail('15462633')
+            _, proxied_again = lab.detail('https://p.eagate.573.jp/game/jubeat/lab/fumen.html?sid=15462633')
+        self.assertTrue(proxied and proxied_again)
+        self.assertEqual(entry.title, 'Snow Goose')
+        self.assertEqual(lab.preferred_proxy, mobile.LAB_LOCAL_PROXY)
+        self.assertIsNone(read.call_args_list[0][1]['opener'])
+        self.assertTrue(all(call[1]['opener'] for call in read.call_args_list[1:]))
+        with patch.object(mobile, '_read', return_value=detail) as explicit:
+            _, used_proxy = lab.detail('15462633', proxy='http://127.0.0.1:12345')
+        self.assertTrue(used_proxy)
+        explicit.assert_called_once()
+
+    def test_lab_does_not_retry_http_refusals_as_transport_failures(self):
+        error = HTTPError(mobile.LAB_RANKING, 403, 'Forbidden', {}, None)
+        with patch.object(mobile, '_read', side_effect=error) as read:
+            with self.assertRaisesRegex(RuntimeError, '403'):
+                mobile.LabClient().catalog()
+        read.assert_called_once()
 
 
 if __name__ == '__main__':
