@@ -455,6 +455,21 @@ def decode_to_pcm(src, rate: int = DEFAULT_RATE,
     return p.stdout
 
 
+def resample_pcm(pcm: bytes, source_rate: int, rate: int, channels: int, frames: int) -> bytes:
+    """Resample signed 16-bit PCM, preserving the requested duration to one frame."""
+    filters = 'aresample=%d,apad,atrim=end_sample=%d' % (rate, frames)
+    cmd = [ffmpeg_exe(), '-v', 'error', '-f', 's16le', '-ar', str(source_rate),
+           '-ac', str(channels), '-i', 'pipe:0', '-af', filters,
+           '-c:a', 'pcm_s16le', '-f', 's16le', 'pipe:1']
+    result = subprocess.run(cmd, input=pcm, capture_output=True,
+                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    if result.returncode != 0:
+        raise RuntimeError('ffmpeg 重采样失败。%s' % result.stderr.decode('utf-8', 'replace')[:400])
+    if len(result.stdout) != frames * channels * 2:
+        raise RuntimeError('重采样后的音频长度校验失败。')
+    return result.stdout
+
+
 def write_wav(path: str, pcm: bytes, rate: int = DEFAULT_RATE,
               channels: int = DEFAULT_CHANNELS) -> None:
     import wave

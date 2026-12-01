@@ -31,6 +31,7 @@ from functools import wraps
 from pathlib import Path
 
 import ub_atlas_capacity as AC
+import ub_bgm_capacity as BC
 
 # ---------------------------------------------------------------- 删除标记规则
 MSC_MAX_STUB = 1024      # *_msc.ifs 小于此值视为空桩（实测 144B）
@@ -367,6 +368,72 @@ def _plan_atlas_capacity(game_dir, updates, engine_override=None):
             'expanded': patched is not None}, patched
 
 
+def _prepare_audio_capacity(game_dir, updates, stage, on_compression=None):
+    future = {rel.lower().replace('\\', '/'): (rel, size, source) for rel, size, source in updates}
+    replacements, compressed, expanded, songs = {}, [], [], []
+    required = 0
+    for rel, size, source in updates:
+        if classify(rel, size) != 'msc':
+            continue
+        peak, report, target = BC.prepare_song(Path(source), rel, stage / rel if stage else None,
+                                               on_compression)
+        required = max(required, peak)
+        compressed.extend(report)
+        if peak > BC.STOCK_LIMIT or report:
+            songs.append(rel)
+        if target is not None:
+            replacements[rel] = (rel, target.stat().st_size, str(target))
+
+    result = {'required': required, 'expanded': expanded, 'compressed': compressed, 'songs': songs}
+    if required <= BC.STOCK_LIMIT and not any(rel in future for rel in BC.SOUND_PATHS):
+        return result, replacements
+    if required > BC.STOCK_LIMIT and game_dir is None:
+        raise ValueError('此包需要扩充游戏音频容量。请指定游戏目录后再生成更新包。')
+
+    originals = {rel: Path(game_dir) / rel for rel in BC.SOUND_PATHS if game_dir}
+    retained = any(path.is_file() and BC.capacity(path.read_bytes()) == BC.EXPANDED_LIMIT
+                   for path in originals.values())
+    available = False
+    for rel in BC.SOUND_PATHS:
+        original = originals.get(rel)
+        source = future.get(rel)
+        if source is None and (original is None or not original.is_file()):
+            continue
+        available = True
+        need = max(required, BC.EXPANDED_LIMIT if source is not None and retained else 0)
+        if need <= BC.STOCK_LIMIT:
+            continue
+        name, _, file = source or (rel, 0, str(original))
+        try:
+            patched = BC.expand(Path(file).read_bytes(), need)
+        except ValueError as exc:
+            raise ValueError('%s。%s' % (name, exc)) from exc
+        if patched is not None:
+            target = stage / name if stage else Path(file)
+            if stage:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(patched)
+            replacements[name] = (name, len(patched), str(target))
+            expanded.append(name)
+
+    if required > BC.STOCK_LIMIT and not available:
+        raise ValueError('此包需要扩充游戏音频容量，但找不到 sound.dll。')
+    return result, replacements
+
+
+def _with_replacements(updates, replacements):
+    remaining = dict(replacements)
+    result = [remaining.pop(item[0], item) for item in updates]
+    return list(remaining.values()) + result
+
+
+def _report_audio_compression(rel, name, size, notify):
+    print('  %s 的 %s 为 %.2f MiB，超过 20 MiB，需要自动压缩。'
+          % (rel, name, size / BC.MIB))
+    if notify:
+        notify(rel, name, size)
+
+
 def _atomic_install(source, destination):
     """A failed copy must not leave a partially written live resource."""
     directory = os.path.dirname(destination)
@@ -416,7 +483,7 @@ def _apply_files(plan, game_dir, backup_dir):
 
 @_serialized_update
 def do_apply(pack_path, game_dir, dry_run=False, allow_delete=False,
-             workdir=None, backup_root=None):
+             workdir=None, backup_root=None, on_audio_compression=None):
     game_dir = os.path.abspath(game_dir)
     if not os.path.isdir(game_dir):
         raise SystemExit('游戏目录不存在：%s' % game_dir)
@@ -438,6 +505,12 @@ def do_apply(pack_path, game_dir, dry_run=False, allow_delete=False,
             continue
         plan['apply'].append((rel, size, s))
 
+    with tempfile.TemporaryDirectory(prefix='update-', dir=workdir) as stage:
+        return _apply_package_plan(pack_path, game_dir, dry_run, workdir, backup_root, plan,
+                                   Path(stage), on_audio_compression)
+
+
+def _apply_package_plan(pack_path, game_dir, dry_run, workdir, backup_root, plan, stage, notify):
     capacity, patched = _plan_atlas_capacity(game_dir, plan['apply'])
     if capacity is not None:
         plan['atlas_capacity'] = capacity
@@ -446,11 +519,29 @@ def do_apply(pack_path, game_dir, dry_run=False, allow_delete=False,
         if capacity['expanded']:
             print('  纹理表自动扩容：%d → %d'
                   % (capacity['before'], capacity['after']))
+    audio, replacements = _prepare_audio_capacity(
+        game_dir, plan['apply'], None if dry_run else stage,
+        lambda rel, name, size: _report_audio_compression(rel, name, size, notify))
+    plan['audio_capacity'] = audio
+    if audio['expanded']:
+        print('  音频容量自动扩充：7.5 → 20 MiB（%s）' % ', '.join(audio['expanded']))
+    for item in audio['compressed']:
+        if item['after'] is not None:
+            print('  已压缩 %s / %s：%.2f → %.2f MiB'
+                  % (item['rel'], item['member'], item['before'] / BC.MIB, item['after'] / BC.MIB))
+
     if patched is not None:
         previous = next((src for rel, _, src in plan['apply'] if rel.lower() == _ENGINE_DLL),
                         os.path.join(game_dir, _ENGINE_DLL))
         plan['apply'] = [(_ENGINE_DLL, len(patched), previous)] + [
             item for item in plan['apply'] if item[0].lower() != _ENGINE_DLL]
+        if not dry_run:
+            patch_file = stage / _ENGINE_DLL
+            patch_file.write_bytes(patched)
+            replacements[_ENGINE_DLL] = (_ENGINE_DLL, len(patched), str(patch_file))
+
+    original_paths = {rel: src for rel, _, src in plan['apply']}
+    plan['apply'] = _with_replacements(plan['apply'], replacements)
 
     print('=== 更新计划 %s ===' % ('(DRY RUN 不写盘)' if dry_run else ''))
     print('  将写入   : %d 个文件' % len(plan['apply']))
@@ -469,30 +560,23 @@ def do_apply(pack_path, game_dir, dry_run=False, allow_delete=False,
     os.makedirs(backup_root, exist_ok=True)
     backup_dir = tempfile.mkdtemp(prefix=time.strftime('%Y%m%d_%H%M%S_'), dir=backup_root)
     stamp = os.path.basename(backup_dir)
-    if patched is None:
-        _apply_files(plan, game_dir, backup_dir)
-    else:
-        # Stage on the configured work drive. The original is backed up with the resources.
-        with tempfile.TemporaryDirectory(prefix='atlas-', dir=workdir) as stage:
-            patch_file = Path(stage) / _ENGINE_DLL
-            patch_file.write_bytes(patched)
-            saved = plan['apply'][0]
-            plan['apply'][0] = (_ENGINE_DLL, len(patched), str(patch_file))
-            try:
-                _apply_files(plan, game_dir, backup_dir)
-            finally:
-                plan['apply'][0] = saved
+    _apply_files(plan, game_dir, backup_dir)
+    plan['apply'] = [(rel, size, original_paths.get(rel, os.path.join(game_dir, rel)))
+                     for rel, size, _ in plan['apply']]
     plan['backup_dir'] = backup_dir
     backed_up = set(plan['backup'])
     added_atlases = {rel: _file_sha256(os.path.join(game_dir, rel.replace('/', os.sep)))
                      for rel, _, _ in plan['apply'] if _atlas_input(rel) and rel not in backed_up}
+    audio_files = set(audio['songs'])
+    added_audio = {rel: _file_sha256(Path(game_dir) / rel) for rel, _, _ in plan['apply']
+                   if rel not in backed_up and (rel in audio_files or rel.lower() in BC.SOUND_PATHS)}
     print('\n  已写入 %d 个文件，被覆盖的原件备份在 %s' % (len(plan['apply']), backup_root))
     with open(os.path.join(workdir, 'last_apply_%s.json' % stamp), 'w', encoding='utf-8') as f:
         json.dump({'pack': pack_path, 'game': game_dir, 'stamp': stamp,
                    'applied': [a for a, _, _ in plan['apply']],
                    'skipped_markers': [a for a, _ in plan['skip_marker']],
-                   'backed_up': plan['backup'], 'atlas_capacity': capacity,
-                   'added_atlas_files': added_atlases},
+                   'backed_up': plan['backup'], 'atlas_capacity': capacity, 'audio_capacity': audio,
+                   'added_atlas_files': added_atlases, 'added_audio_files': added_audio},
                   f, ensure_ascii=False, indent=1)
     return plan
 
@@ -593,6 +677,7 @@ def _merge_music_info(game_dir, pack_src, out_dir):
         len(new_blocks), final_n, base_id, out)
 
 
+@_serialized_update
 def do_build(pack_path, game_dir=None, out_root=None, workdir=None):
     """拖放式主流程：产出「可直接覆盖到游戏本体」的更新包目录"""
     pack_path = os.path.abspath(pack_path)
@@ -617,7 +702,7 @@ def do_build(pack_path, game_dir=None, out_root=None, workdir=None):
 
     src = extract_pack(pack_path, os.path.join(workdir, 'extract'))
     entries = read_pack(pack_path)
-    removed, copied, manual = [], 0, []
+    removed, updates = [], []
     for rel, size in entries:
         s = os.path.join(src, rel.replace('/', os.sep))
         if not os.path.exists(s):
@@ -625,18 +710,25 @@ def do_build(pack_path, game_dir=None, out_root=None, workdir=None):
         if is_deletion_marker(rel, size):
             removed.append((rel, size))
             continue
-        low = rel.replace('\\', '/').lower()
-        if low.startswith('modules/') and low.endswith('.dll'):
-            d = os.path.join(out_dir, '_manual', os.path.basename(rel) + '.new')
-        elif low == 'data/music_info/music_info.xml':
-            continue                          # 由曲表合并统一产出
-        elif low in ('data/d3/package/alldata.bin', 'data/d3/package/allomni.bin'):
-            continue                          # 由包表合并统一产出
-        else:
-            d = os.path.join(out_dir, rel.replace('/', os.sep))
-        os.makedirs(os.path.dirname(d), exist_ok=True)
-        shutil.copy2(s, d)
-        copied += 1
+        updates.append((rel, size, s))
+
+    copied = 0
+    with tempfile.TemporaryDirectory(prefix='update-', dir=workdir) as staging:
+        audio, replacements = _prepare_audio_capacity(
+            game_dir, updates, Path(staging),
+            lambda rel, name, size: _report_audio_compression(rel, name, size, None))
+        for rel, _, source in _with_replacements(updates, replacements):
+            low = rel.replace('\\', '/').lower()
+            if low in ('data/music_info/music_info.xml',
+                       'data/d3/package/alldata.bin', 'data/d3/package/allomni.bin'):
+                continue                       # 由曲表和包表合并统一产出
+            if (low.startswith('modules/') and low.endswith('.dll') and rel not in audio['expanded']
+                    and not (low in BC.SOUND_PATHS and audio['required'] > BC.STOCK_LIMIT)):
+                dest = os.path.join(out_dir, '_manual', os.path.basename(rel) + '.new')
+            else:
+                dest = os.path.join(out_dir, rel.replace('/', os.sep))
+            _atomic_install(source, dest)
+            copied += 1
 
     added, note = _merge_music_info(game_dir, src, out_dir)
     tbl_notes = merge_pkg_tables(game_dir, src, out_dir)
@@ -646,6 +738,11 @@ def do_build(pack_path, game_dir=None, out_root=None, workdir=None):
         f.write(READ_ME.format(out=out_dir, ts=time.strftime('%Y-%m-%d %H:%M'), pack=pack_path))
         f.write('\n本次统计：\n  写入文件 %d 个\n  剔除删除标记 %d 个\n  曲表：%s\n'
                 % (copied, len(removed), note))
+        if audio['expanded']:
+            f.write('\n音频容量已扩充到 20 MiB（%s）\n' % ', '.join(audio['expanded']))
+        for item in audio['compressed']:
+            f.write('已压缩 %s / %s：%.2f → %.2f MiB\n'
+                    % (item['rel'], item['member'], item['before'] / BC.MIB, item['after'] / BC.MIB))
         if tbl_notes:
             f.write('\n包表合并：\n')
             for n in tbl_notes:
@@ -974,17 +1071,25 @@ def do_rollback(workdir, stamp=None, list_only=False):
     receipt = Path(workdir) / ('last_apply_%s.json' % stamp)
     if receipt.is_file():
         info = json.loads(receipt.read_text(encoding='utf-8'))
-        added = info.get('added_atlas_files') or {}
-        if added and Path(info['game']).resolve() != Path(game).resolve():
+        added_atlases = info.get('added_atlas_files') or {}
+        added_audio = info.get('added_audio_files') or {}
+        if (added_atlases or added_audio) and Path(info['game']).resolve() != Path(game).resolve():
             raise ValueError('此批次属于另一个游戏目录：%s' % info['game'])
-        remove = []
-        for rel, digest in added.items():
+        for rel in added_atlases:
             if not _atlas_input(rel):
                 raise ValueError('备份记录中的图集路径无效：%s' % rel)
+        for rel in added_audio:
+            if rel.lower() not in BC.SOUND_PATHS and not rel.lower().endswith('_msc.ifs'):
+                raise ValueError('备份记录中的音频路径无效：%s' % rel)
+        remove = []
+        root = Path(game).resolve()
+        for rel, digest in {**added_atlases, **added_audio}.items():
             path = Path(game) / rel
+            if root not in path.resolve().parents:
+                raise ValueError('备份记录中的路径超出游戏目录：%s' % rel)
             if path.is_file():
                 if _file_sha256(path) != digest:
-                    raise ValueError('图集已被后续更新修改，请先回滚较新的批次：%s' % rel)
+                    raise ValueError('文件已被后续更新修改，请先回滚较新的批次：%s' % rel)
                 remove.append(path)
         for file in remove:
             file.unlink()

@@ -2035,7 +2035,8 @@ class StoreGUI:
                    "  普通文件：%d\n"
                    "  谱面：%d\n"
                    "  贴图：%d\n"
-                   "\n安装前会核对分组图集容量，必要时自动扩容。\n"
+                   "\n安装前会核对分组图集和背景音乐容量，必要时自动扩容。\n"
+                   "超过 20 MiB 的音频会自动压缩。\n"
                    % (os.path.basename(pack_path), scan.get("entries", 0),
                       scan.get("normal_files", 0), scan.get("charts", 0),
                       scan.get("textures", 0)))
@@ -2061,10 +2062,16 @@ class StoreGUI:
 
             self.set_status("正在应用更新包（已备份）…")
 
+            def notify_audio(rel, name, size):
+                text = "%s 的 %s 为 %.2f MiB，超过 20 MiB，正在自动压缩…" % (
+                    os.path.basename(rel), name, size / (1 << 20))
+                self.async_.q.put((self.set_status, (text,), {}))
+
             def work2():
                 try:
                     return UU.do_apply(pack_path, game,
-                                       dry_run=False, allow_delete=allow_delete)
+                                       dry_run=False, allow_delete=allow_delete,
+                                       on_audio_compression=notify_audio)
                 except SystemExit as ex:                     # do_apply 用 SystemExit 报错
                     raise RuntimeError(str(ex))
 
@@ -2078,6 +2085,19 @@ class StoreGUI:
                 if capacity.get("expanded"):
                     extra += "\n\n纹理表自动扩容：%d → %d" % (
                         capacity["before"], capacity["after"])
+                audio = plan.get("audio_capacity") or {}
+                if audio.get("expanded"):
+                    extra += "\n\n背景音乐上限已自动扩充到 20 MiB。"
+                compressed = audio.get("compressed") or []
+                if compressed:
+                    lines = ["%s / %s  %.2f → %.2f MiB" % (
+                        os.path.basename(item["rel"]), item["member"],
+                        item["before"] / (1 << 20), item["after"] / (1 << 20))
+                        for item in compressed[:6]]
+                    if len(compressed) > len(lines):
+                        lines.append("其余条目见更新记录。")
+                    extra += "\n\n已压缩 %d 个超过 20 MiB 的音频：\n%s" % (
+                        len(compressed), "\n".join(lines))
                 if dlls:
                     extra += "\n\n⚠ 包含新版 DLL：%s" % "、".join(
                         d["rel"] for d in dlls[:3])
