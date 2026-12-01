@@ -23,6 +23,7 @@ shots/
 tests/*
 !tests/test_atlas_capacity.py
 !tests/test_bgm_capacity.py
+!tests/test_lab_api.py
 !tests/test_mobile_preview.py
 _probe/
 _MEI*/
@@ -52,6 +53,7 @@ _MEI*/
 ub_store_data/
 config.json
 credentials.json
+lab_account.json
 *.key
 *.pem
 id_ed25519*

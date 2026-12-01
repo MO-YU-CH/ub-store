@@ -7,6 +7,7 @@ from tkinter import filedialog, messagebox, ttk
 import webbrowser
 
 import ub_mobile as mobile
+import ub_lab as lab
 import ub_preview as preview
 
 
@@ -22,6 +23,8 @@ class MobilePage:
         self.visible = []
         self.request = 0
         self.downloaded = mobile.saved_lab_charts(cache())
+        self.account_file = Path(cache()).parent / 'lab_account.json'
+        self.account = lab.load_account(self.account_file)
         self.linked = {}
         self.official_entries = {e.lab_id: e for e in mobile.bundled_lab_entries()}
         self.official_entries.update(self.downloaded)
@@ -40,6 +43,8 @@ class MobilePage:
         self.custom_pick.pack(side='left', padx=6)
         ttk.Button(modes, text='官网搜索', command=lambda: self._official('')).pack(side='right')
         ttk.Button(modes, text='代理设置', command=configure_proxy).pack(side='right', padx=6)
+        self.account_pick = ttk.Button(modes, text='Lab 账号', command=self._configure_account)
+        self.account_pick.pack(side='right', padx=6)
         self.refresh = ttk.Button(modes, text='同步公开目录', command=self.refresh_official)
         self.refresh.pack(side='right', padx=6)
 
@@ -268,7 +273,8 @@ class MobilePage:
         for i, e in enumerate(self.visible):
             self.table.insert('', 'end', iid=str(i), values=(e.title, e.chart_title, e.artist, e.author,
                                                                e.difficulty, e.lab_id,
-                                                               '可预览' if e.source else '仅目录'))
+                                                               '可预览' if e.source
+                                                               else ('可直连' if e.lab_id else '仅目录')))
             if selected and ((e.lab_id and e.lab_id == selected.lab_id)
                              or (e.source and e.source == selected.source)):
                 self.table.selection_set(str(i))
@@ -282,8 +288,9 @@ class MobilePage:
 
     def _sync(self, _=None):
         entry = self._selected()
-        for button in (self.preview, self.save, self.attach):
+        for button in (self.preview, self.attach):
             button.configure(state='normal' if entry and entry.source else 'disabled')
+        self.save.configure(state='normal' if entry and (entry.source or entry.lab_id) else 'disabled')
         self.details.configure(state='normal' if entry and entry.lab_id else 'disabled')
         self.associate.configure(state='normal' if self.official_mode and entry and entry.lab_id else 'disabled')
 
@@ -347,8 +354,15 @@ class MobilePage:
 
     def _save(self, audio=''):
         entry = self._selected()
-        if entry is None or not entry.source:
+        if entry is None or not (entry.source or entry.lab_id):
             return
+        account = None
+        if not entry.source:
+            if self.account is None:
+                self._configure_account()
+            account = self.account
+            if account is None:
+                return
         self.status('正在下载谱面…')
         cache = self.cache()
 
@@ -360,10 +374,56 @@ class MobilePage:
             self.open_downloads()
 
         def work():
-            mobile.save_download(entry, cache, audio)
+            target = entry
+            if not entry.source:
+                chart = account.chart(entry.lab_id)
+                target = replace(entry, source=str(lab.store(chart, Path(cache) / 'lab-src')))
+            mobile.save_download(target, cache, audio)
             return mobile.saved_lab_charts(cache)
 
         self.runner.run(work, done, self._error)
+
+    def _configure_account(self):
+        """Store the mobile token pair, which is what makes direct downloads work."""
+        dialog = tk.Toplevel(self.root)
+        dialog.title('jubeat Lab. 账号')
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        form = ttk.Frame(dialog, padding=14)
+        form.pack(fill='both', expand=True)
+        token = tk.StringVar(value=self.account.token if self.account else '')
+        device = tk.StringVar(value=self.account.device_id if self.account else '')
+        proxy = tk.StringVar(value=self.account.proxy if self.account else (self.read_proxy() or ''))
+        for row, (label, variable) in enumerate((('登录令牌', token), ('设备标识', device),
+                                                 ('接口代理', proxy))):
+            ttk.Label(form, text=label).grid(row=row, column=0, sticky='w', pady=4)
+            ttk.Entry(form, textvariable=variable, width=62).grid(row=row, column=1, sticky='we', pady=4)
+        ttk.Label(form, text='令牌来自已登录的移动端客户端，只保存在本机。',
+                  style='Dim.TLabel').grid(row=3, column=0, columnspan=2, sticky='w', pady=(8, 0))
+        actions = ttk.Frame(form)
+        actions.grid(row=4, column=0, columnspan=2, sticky='e', pady=(12, 0))
+
+        def confirm():
+            values = (token.get().strip(), device.get().strip(), proxy.get().strip())
+            if not values[0] or not values[1]:
+                messagebox.showwarning('jubeat Lab.', '请填写令牌与设备标识。', parent=dialog)
+                return
+            try:
+                lab.save_account(self.account_file, *values)
+            except OSError as exc:
+                messagebox.showerror('jubeat Lab.', str(exc), parent=dialog)
+                return
+            self.account = lab.Account(*values)
+            dialog.destroy()
+            self.status('正在验证 Lab. 账号…')
+            self.runner.run(self.account.sign_in, lambda _: self.status('Lab. 账号可用，可直接下载谱面'),
+                            self._error)
+
+        ttk.Button(actions, text='取消', command=dialog.destroy).pack(side='right')
+        ttk.Button(actions, text='保存', style='Accent.TButton',
+                   command=confirm).pack(side='right', padx=(0, 8))
+        dialog.grab_set()
+        dialog.wait_window()
 
     def _error(self, exc):
         self.status('移动端谱面处理失败')
