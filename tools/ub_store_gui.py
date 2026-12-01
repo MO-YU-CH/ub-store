@@ -1532,10 +1532,7 @@ class StoreGUI:
         self.reload_page()
 
     def _load_batch(self, first=False):
-        """拉**下一批**（商店 1 页 + 公开各 status 1 页），追加后重新渲染当前页。
-
-        不一次拉全库：公开接口 30 条/页 + 限速 ~1 req/s，且 `total` 字段是假的，
-        所以按需增量拉取 —— 打开界面只发 5 个请求（商店 1 页 + 公开 4×1 页）。
+        """按页读取商店和公开谱库，追加结果后重新渲染当前页。
 
         ⚠️ **必须防重入**：Async.run 每次都会新开工作线程，用户快速连点「下一页」
         会并发调用 `session.next_batch()`，而 BrowseSession 的 `_seen` / `_anon_page`
@@ -1550,15 +1547,14 @@ class StoreGUI:
         # ⚠️ Tk 变量只能在**主线程**读：在后台 work() 里访问 self.var_pad_only
         # 会与主线程的 Tk 事件循环争 Tcl 锁（主线程紧密 update 时直接死锁）。
         pad_only = bool(self.var_pad_only.get())
-        self.set_status("正在拉取一批（商店 1 页 + 公开 4×1 页）…")
+        self.set_status("正在读取 Malody 谱库…")
         self._loading = True
 
         def work():
             if self.session is None:
                 self.session = S.BrowseSession(
                     self.client, mode=S.MODE_PAD, pad_only=pad_only)
-            # 首次只拉 1 页：每页要 4 个公开请求（限速 ~1 req/s），拉 2 页要
-            # 近 40 秒才出内容。先快速把首屏铺出来，之后每批拉 2 页保证翻页快。
+            # 第一批只读一页，后续提前读两页，减少翻页等待。
             return self.session.next_batch(pages=1 if first else None)
 
         def done(res):
@@ -1571,6 +1567,8 @@ class StoreGUI:
             self.source_label = "商店 %d + 公开 %d（已加载 %d%s）" % (
                 p.get("store", 0), p.get("anon", 0), len(self.all_rows),
                 "" if more else "，已到底")
+            if self.session and self.session.public_catalog_unavailable:
+                self.source_label += " · 公开谱库暂不可用，可刷新重试"
             # 若这次拉取是为了跳到更后面的页，等数据到位后再改页码
             if self._pending_page is not None:
                 self.page = self._pending_page

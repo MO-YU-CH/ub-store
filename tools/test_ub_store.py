@@ -21,6 +21,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from urllib.parse import parse_qs, urlsplit
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
@@ -34,7 +35,9 @@ class MockTransport(S.Client):
     """把 request() 换成查表；记录调用，绝不联网。"""
 
     def __init__(self, routes, cfg=None):
-        super().__init__(cfg or S.default_config())
+        if cfg is None:
+            cfg = dict(S.default_config(), legacy_base="https://legacy.example.test")
+        super().__init__(cfg)
         self.routes = routes            # list[ (predicate, handler) ]
         self.calls = []
 
@@ -168,6 +171,58 @@ class TestListAndPaging(BaseCase):
         with self.assertRaises(S.StoreError) as cm:
             c.legacy_list()
         self.assertEqual(cm.exception.code, -1)
+
+    def test_official_public_catalog_uses_guest_and_one_request_per_page(self):
+        def filter_page(url, method, body):
+            parsed = urlsplit(url)
+            q = parse_qs(parsed.query)
+            page = int(q["page"][0])
+            self.assertEqual(parsed.hostname, "api.mugzone.net")
+            self.assertEqual(q["status"], ["3"])
+            self.assertEqual(q["mode"], ["4"])
+            self.assertEqual(q["key"], ["GUEST"])
+            self.assertEqual(q["lang"], ["jp"])
+            self.assertEqual(q["uid"], ["1"])
+            return {"code": 0, "total": 62, "data": {"total": 3, "list": [
+                {"id": 10 + page, "title": "Song %d" % page, "mode": 4}]}}
+
+        c = MockTransport([
+            (lambda u, m, b: u == S.DEFAULT_API_BASE + "/web/auth/guest/wt",
+             lambda u, m, b: {"code": 0, "token": "GUEST"}),
+            (lambda u, m, b: "/community/chart/filter?" in u, filter_page),
+        ], cfg=dict(S.default_config(), api_base="https://store.example.test/api"))
+        sess = S.BrowseSession(c, include_store=False)
+        first, more = sess.next_batch(pages=1)
+        second, _ = sess.next_batch(pages=1)
+        self.assertTrue(more)
+        self.assertEqual([row["cid"] for row in first + second], [10, 11])
+        self.assertEqual(len(c.calls), 3)
+        self.assertEqual(c.legacy_list(status=3, page=2)["total"], 62)
+
+    def test_official_public_catalog_renews_expired_guest_token(self):
+        tokens = iter(["OLD", "NEW"])
+        c = MockTransport([
+            (lambda u, m, b: "/guest/wt" in u,
+             lambda u, m, b: {"code": 0, "uid": 1, "key": next(tokens)}),
+            (lambda u, m, b: "key=OLD" in u, lambda u, m, b: {"code": -1000}),
+            (lambda u, m, b: "key=NEW" in u,
+             lambda u, m, b: {"code": 0, "total": 0, "data": {"list": []}}),
+        ], cfg=S.default_config())
+        self.assertEqual(c.legacy_list()["list"], [])
+        self.assertEqual(len(c.calls), 4)
+
+    def test_browse_session_reports_public_failure_and_keeps_store_results(self):
+        c = MockTransport([
+            (lambda u, m, b: "/guest/wt" in u, lambda u, m, b: {"code": -1000}),
+            (lambda u, m, b: "/store/list?" in u,
+             lambda u, m, b: {"code": 0, "data": [{"sid": 1, "title": "Store song"}]}),
+        ], cfg=S.default_config())
+        sess = S.BrowseSession(c, uid=1, key="STORE")
+        rows, _ = sess.next_batch(pages=1)
+        self.assertEqual([row["sid"] for row in rows], [1])
+        self.assertTrue(sess.public_catalog_unavailable)
+        with self.assertRaisesRegex(S.StoreError, "暂时无法读取 Malody 谱库"):
+            S.BrowseSession(c, include_store=False).next_batch(pages=1)
 
     # ---- 「列表获取不全」回归：必须按游标/页码把全库取完 ----
     def test_store_list_all_follows_cursor_until_hasmore_false(self):

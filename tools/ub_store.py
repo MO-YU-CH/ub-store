@@ -266,22 +266,23 @@ class StoreError(Exception):
 
 
 class BrowseSession:
-    """「商店 + 公开」双来源**增量**浏览会话（打开界面只发 5 个请求，翻页时再拉下一批）。
+    """「商店 + 公开」双来源的增量浏览会话。
 
     每次 `next_batch()` 只拉一小批：
       * 商店：**1 页**（20 条，游标翻页，记住 `next` 游标）
       * 公开：**每个 status 1 页**（各 30 条，`page` 递增）
     合并 + 按「标题+艺人」去重后返回**新增**条目；两来源都取尽时 has_more=False。
 
-    为什么要增量：公开接口 30 条/页 + 限速 ~1 req/s，一次拉全库要几十秒到几分钟；
-    而且 `total` 字段是假的（无法预知到底有多少），所以按需翻页最合适。
+    官网公开谱库支持一次查询全部状态。自定义旧版谱库可以逐个查询状态。
     """
 
-    def __init__(self, client, mode=MODE_PAD, pad_only=False, statuses=(0, 1, 2, 3),
+    def __init__(self, client, mode=MODE_PAD, pad_only=False, statuses=None,
                  include_store=True, include_anon=True, uid=None, key=None):
         self.c = client
         self.mode = mode
         self.pad_only = pad_only
+        if statuses is None:
+            statuses = (3,) if getattr(client, "uses_official_public_catalog", False) else (0, 1, 2, 3)
         self.statuses = tuple(statuses)
         self.include_store = include_store
         self.include_anon = include_anon
@@ -294,6 +295,7 @@ class BrowseSession:
         self.batches = 0
         self.scanned = 0
         self.parts = {"store": 0, "anon": 0}
+        self.public_catalog_unavailable = False
 
     @staticmethod
     def _key_of(it):
@@ -331,13 +333,17 @@ class BrowseSession:
         合并后按 `_key_of`（title|artist）去重，只回新增的。
         """
         new = []
+        received_response = False
+        request_failed = False
         # --- 商店：1 页（游标） ---
         if self.include_store and self._store_more:
             try:
                 r = self.c.store_list(word="", mode=self.mode,
                                       from_=self._store_cursor,
                                       uid=self.uid, key=self.key)
-            except Exception:                # pragma: no cover
+                received_response = True
+            except Exception:
+                request_failed = True
                 r = {}
             data = list(r.get("data") or [])
             self.scanned += len(data)
@@ -358,15 +364,18 @@ class BrowseSession:
             if nxt:
                 self._store_cursor = nxt
         # --- 公开：每个 status 各 1 页 ---
-        if self.include_anon:
+        if self.include_anon and self._anon_more:
             got_any = False
+            received_public_response = False
             for st in self.statuses:
                 pg = self._anon_page[st]
                 try:
                     r = self.c.legacy_list(status=st, mode=self.mode,
                                            count=30, page=pg)
-                except Exception:            # pragma: no cover
+                except Exception:
+                    request_failed = True
                     continue
+                received_response = received_public_response = True
                 data = list(r.get("list") or [])
                 self._anon_page[st] = pg + 1
                 self.scanned += len(data)
@@ -374,7 +383,7 @@ class BrowseSession:
                     got_any = True
                 for it in data:
                     it = dict(it)
-                    it["cid"] = it.get("id")     # 匿名条目的 id 就是 cid
+                    it["cid"] = it.get("cid") or it.get("id")
                     it["__src"] = "anon"
                     k = self._key_of(it)
                     if k in self._seen:
@@ -383,6 +392,9 @@ class BrowseSession:
                     new.append(it)
                     self.parts["anon"] += 1
             self._anon_more = got_any
+            self.public_catalog_unavailable = bool(self.statuses and not received_public_response)
+        if request_failed and not received_response:
+            raise StoreError(-1000, "暂时无法读取 Malody 谱库，请检查连接后刷新。")
         return new
 
 
@@ -679,6 +691,8 @@ class Client:
         self.quiet = quiet
         self._last_req = 0.0
         self._lock = threading.Lock()
+        self._guest_lock = threading.Lock()
+        self._public_guest = None
         self._cookies = CookieJar()
         self._log = []
         self._last_resp = {}           # 最近一次 HTTP 响应（url/status/text），供诊断
@@ -792,40 +806,60 @@ class Client:
         return res
 
     # ---- 公开只读 ----
-    def legacy_list(self, status=0, mode=MODE_PAD, count=30, page=0, lang="jp"):
-        """匿名公开谱面列表（无需 token）。返回 {total, list:[...]}。
+    @property
+    def uses_official_public_catalog(self):
+        base = self.cfg.get("legacy_base") or DEFAULT_LEGACY_BASE
+        parsed = urllib.parse.urlsplit(base)
+        return parsed.hostname == "m.mugzone.net" and not parsed.path.rstrip("/")
 
-        🔴 `lang` 决定标题语言：默认不带会返回"标准化标题"（罗马字/拼音/英文），
-        传 **`lang=jp`** 才会返回**原始标题**（日文原名）。
-        实测：不带 → 30 条里含中日文 0 条；`lang=jp` → 4 条。
-        注意参数值是 **`jp`** 而不是 ISO 标准的 `ja`（`ja` 无效）。
-        """
-        base = (self.cfg.get("legacy_base") or DEFAULT_LEGACY_BASE).rstrip("/")
+    def legacy_list(self, status=0, mode=MODE_PAD, count=30, page=0, lang="jp"):
+        """读取公开谱面，返回 {total, list:[...]}。lang=jp 请求原始标题。"""
         q = {"status": status, "mode": mode, "count": count, "page": page}
         if lang:
             q["lang"] = lang
-        url = base + "/page/chart/filter?" + urllib.parse.urlencode(q)
-        res = self.request(url)
-        self._ok(res)
-        data = res.get("data") or {}
-        return {"total": int(data.get("total") or 0),
-                "list": list(data.get("list") or [])}
+        if self.uses_official_public_catalog:
+            q.update(free=0, creator="", keyword="", sort="time", order="desc")
+            res = self._public_chart_page(q)
+            data = res.get("data")
+            if not isinstance(data, dict) or not isinstance(data.get("list"), list):
+                raise StoreError(-1000, "Malody 公开谱库返回结构异常")
+            return {"total": int(res.get("total") or 0), "list": data["list"]}
 
-    def guest_token(self):
+        base = (self.cfg.get("legacy_base") or DEFAULT_LEGACY_BASE).rstrip("/")
+        res = self._ok(self.request(base + "/page/chart/filter?" + urllib.parse.urlencode(q)))
+        data = res.get("data") or {}
+        return {"total": int(data.get("total") or 0), "list": list(data.get("list") or [])}
+
+    def _public_chart_page(self, params):
+        for _ in range(2):
+            with self._guest_lock:
+                if self._public_guest is None:
+                    self._public_guest = self.guest_token(base=DEFAULT_API_BASE)
+                guest = self._public_guest
+            url = DEFAULT_API_BASE + "/community/chart/filter?" + urllib.parse.urlencode(
+                dict(params, **guest))
+            res = self.request(url)
+            if not isinstance(res, dict) or res.get("code") != -1000:
+                return self._ok(res)
+            with self._guest_lock:
+                if self._public_guest is guest:
+                    self._public_guest = None
+        return self._ok(res)
+
+    def guest_token(self, base=None):
         """游客 token（可拉列表/详情，**不能下载**）。"""
-        res = self._api("/web/auth/guest/wt")
-        self._ok(res)
-        return {"uid": res.get("uid"), "key": res.get("key")}
+        path = "/web/auth/guest/wt"
+        res = self._ok(self.request(base + path) if base else self._api(path))
+        key = res.get("key") or res.get("token")
+        if not key:
+            raise StoreError(-1000, "Malody 公开谱库没有返回游客凭证")
+        return {"uid": res.get("uid") or 1, "key": key}
 
     def legacy_list_all(self, status=0, mode=MODE_PAD, max_pages=None,
                         max_items=None, progress=None):
         """把匿名公开列表按 `page` 递增**取全**。
 
-        该接口的坑（实测）：
-          * **忽略 `count`**，恒 30 条/页；
-          * `total` 与实际返回**不一致**（可能出现「累计条数 > total」），
-            因此不能用 total 当循环终止条件，只能「某页没有新条目就停」；
-          * 页间可能重叠 ⇒ 按 `id`(=cid) 去重。
+        兼容旧版谱库缺少可靠的总数，空页或没有新条目时停止。按谱面 id 去重。
         """
         max_pages = 60 if max_pages is None else max_pages
         max_items = 2000 if max_items is None else max_items
@@ -1039,7 +1073,7 @@ class Client:
     #   ⇒ 只看商店会以为「jubeat 自制谱只有 135 首」，实际公开库里多得多。
     # 匿名源较慢（30 条/页 + 限速 ~1 req/s），故用 anon_pages 限定每个 status 最多翻几页。
     def browse_all(self, mode=MODE_PAD, pad_only=False, anon_pages=10,
-                   statuses=(0, 1, 2, 3), include_store=True, include_anon=True,
+                   statuses=None, include_store=True, include_anon=True,
                    progress=None, uid=None, key=None):
         """合并「商店谱面」与「公开谱面（匿名）」两个来源，返回去重后的统一列表。
 
@@ -1074,6 +1108,8 @@ class Client:
                 pass
 
         if include_anon:
+            if statuses is None:
+                statuses = (3,) if self.uses_official_public_catalog else (0, 1, 2, 3)
             seen_anon = set()
             for st in statuses:
                 try:
