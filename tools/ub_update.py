@@ -27,7 +27,7 @@ import urllib.request
 # ---------------------------------------------------------------------------
 # 版本与更新源
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.22.3"
+APP_VERSION = "1.22.4"
 GITHUB_REPO = "MO-YU-CH/ub-store"
 
 #: 各平台从 Release 资产里挑哪个文件。key 由 pick_asset_key() 决定。
@@ -311,7 +311,11 @@ def replace_self(new_exe, restart=True, exe=None):
         os.rename(old, exe)                # 失败则回滚，别把程序弄丢
         raise
     if restart:
-        subprocess.Popen([exe], close_fds=True)
+        # 同路径重启时独立解包，防止旧 bootloader 退出时清掉新进程的运行文件。
+        env = os.environ.copy()
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        env.pop("_MEIPASS2", None)  # 兼容 Win7 版使用的旧 PyInstaller
+        subprocess.Popen([exe], close_fds=True, env=env)
     return exe
 
 

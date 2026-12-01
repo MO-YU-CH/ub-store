@@ -190,6 +190,18 @@ class TestReplaceSelf(unittest.TestCase):
             self.assertEqual(f.read(), self.NEW_EXE)
         self.assertTrue(os.path.exists(self.exe + U.OLD_SUFFIX))
 
+    def test_restart_uses_independent_pyinstaller_runtime(self):
+        with mock.patch.dict(os.environ, {"_MEIPASS2": "old-runtime", "UB_STORE_DATA": "data"}):
+            with mock.patch.object(U.subprocess, "Popen") as launch:
+                U.replace_self(self.new, exe=self.exe)
+            args, kwargs = launch.call_args
+            self.assertEqual(args, ([self.exe],))
+            self.assertTrue(kwargs["close_fds"])
+            self.assertEqual(kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+            self.assertEqual(kwargs["env"]["UB_STORE_DATA"], "data")
+            self.assertNotIn("_MEIPASS2", kwargs["env"])
+            self.assertEqual(os.environ["_MEIPASS2"], "old-runtime")
+
     def test_rejects_truncated_new_exe(self):
         # 下载被截断（缺末尾 cookie）时必须拒绝，且**原 exe 一个字都不能动**
         trunc = os.path.join(self.d, "app.trunc.exe")
