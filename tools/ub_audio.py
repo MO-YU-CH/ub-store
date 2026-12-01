@@ -458,11 +458,30 @@ def decode_to_pcm(src, rate: int = DEFAULT_RATE,
 def resample_pcm(pcm: bytes, source_rate: int, rate: int, channels: int, frames: int) -> bytes:
     """Resample signed 16-bit PCM, preserving the requested duration to one frame."""
     filters = 'aresample=%d,apad,atrim=end_sample=%d' % (rate, frames)
-    cmd = [ffmpeg_exe(), '-v', 'error', '-f', 's16le', '-ar', str(source_rate),
-           '-ac', str(channels), '-i', 'pipe:0', '-af', filters,
-           '-c:a', 'pcm_s16le', '-f', 's16le', 'pipe:1']
-    result = subprocess.run(cmd, input=pcm, capture_output=True,
-                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    try:
+        cmd = [ffmpeg_exe(), '-v', 'error', '-f', 's16le', '-ar', str(source_rate),
+               '-ac', str(channels), '-i', 'pipe:0', '-af', filters,
+               '-c:a', 'pcm_s16le', '-f', 's16le', 'pipe:1']
+        result = subprocess.run(cmd, input=pcm, capture_output=True,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except OSError as exc:
+        if not isinstance(exc, FileNotFoundError) and getattr(exc, 'winerror', None) not in (193, 216):
+            raise
+        # The Win7 build uses Python 3.7, which includes a native PCM converter.
+        # On 32-bit Windows it can run when the bundled 64-bit FFmpeg cannot.
+        try:
+            import audioop
+        except ImportError:
+            raise exc from None
+        data, _ = audioop.ratecv(pcm, 2, channels, source_rate, rate, None,
+                                 min(rate, source_rate), max(0, source_rate - rate))
+        frame_size = channels * 2
+        required = frames * frame_size
+        if len(data) == required - frame_size:
+            return data + data[-frame_size:]
+        if len(data) == required:
+            return data
+        raise RuntimeError('重采样后的音频长度校验失败。') from exc
     if result.returncode != 0:
         raise RuntimeError('ffmpeg 重采样失败。%s' % result.stderr.decode('utf-8', 'replace')[:400])
     if len(result.stdout) != frames * channels * 2:

@@ -1,6 +1,7 @@
 """Regression tests for the updater's audio preflight and rollback."""
 
 import hashlib
+from importlib.util import find_spec
 import os
 from pathlib import Path
 import struct
@@ -121,6 +122,24 @@ class AudioUpdate(unittest.TestCase):
         self.assertEqual(fmt['loop_end'], round(7000 * fmt['sample_rate'] / rate))
         self.assertEqual(installed.get_member('bsc.eve').data, CHART)
         self.assertEqual(UC.MiscIfs(path=source).get_member('bgm.bin').data, bgm)
+
+    @unittest.skipUnless(find_spec('audioop'), 'native Windows 7 PCM converter unavailable')
+    def test_32bit_windows_compresses_when_ffmpeg_cannot_run(self):
+        frames = 9000
+        bgm = UA.build_bmp(b'', frames, adpcm=b'\x08\x80' * (frames // 2))
+        self.write(self.pack, SONG, song_bytes(bgm))
+        bad_format = OSError('bad executable format')
+        bad_format.winerror = 193
+        with patch.object(UA, 'ffmpeg_exe', return_value='ffmpeg.exe'), \
+                patch.object(UA.subprocess, 'run', side_effect=bad_format):
+            result = self.apply()
+        entry, = result['audio_capacity']['compressed']
+        self.assertLessEqual(entry['after'], BC.EXPANDED_LIMIT)
+        saved = UC.MiscIfs(path=self.game / SONG).get_member('bgm.bin').data
+        fmt = UA.parse_bmp(saved)
+        expected_frames = (frames * fmt['sample_rate'] + 47999) // 48000
+        self.assertEqual(fmt['num_samples'], expected_frames)
+        self.assertEqual(fmt['channels'], 2)
 
     def test_keeps_previous_expansion_when_package_replaces_stock_dll(self):
         self.sound.write_bytes(self.expanded)
