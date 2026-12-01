@@ -1538,6 +1538,24 @@ def one_click_install(folder: str, game=None, music_id=None, own_audio=True,
     if not _looks_like_game(game):
         raise StoreError(-1, "游戏目录不对（缺少 spice.exe / data_mods）：%s" % game)
 
+    native = None
+    if os.path.basename(os.path.normpath(folder)).startswith('mobile-'):
+        from pathlib import Path
+        import ub_bgm_capacity as bgm
+        import ub_mobile as mobile
+        import ub_sequence_capacity as seq
+
+        path = Path(folder) / 'chart.eve'
+        if path.is_file():
+            events, native = mobile.fetch_chart(mobile.Entry(str(path), card['title']))
+            game_path = Path(game)
+            sequence = next((game_path / p for p in seq.SEQUENCE_PATHS if (game_path / p).is_file()), None)
+            limit = (seq.capacity(sequence.read_bytes()) if sequence else None) or seq.STOCK_LIMIT
+            if len(native) > limit or len(events) >= 4096:
+                raise StoreError(-1, '移动端谱面超过当前实机的读取范围（%d 字节、最多 4095 个事件）。' % limit)
+            sound = next((game_path / p for p in bgm.SOUND_PATHS if (game_path / p).is_file()), None)
+            audio_limit = (bgm.capacity(sound.read_bytes()) if sound else None) or bgm.STOCK_LIMIT
+
     cfg = load_config()
     if version_mask is None:
         version_mask = (cfg.get("custom_version_mask") or "").strip() or None
@@ -1579,6 +1597,10 @@ def one_click_install(folder: str, game=None, music_id=None, own_audio=True,
                        version_mask=version_mask,
                        grouping_category=grouping_category,
                        reading_prefix=(cfg.get("custom_reading_prefix") or "").strip() or None)
+    if native is not None:
+        plan['native_eve_path'] = str(path.resolve())
+        plan['native_eve_sha256'] = hashlib.sha256(native).hexdigest()
+        plan['audio_limit'] = audio_limit
     if progress:
         progress(1, "安装中（编码音源/贴图）…")
     res = run_install(plan, apply=True, workdir=newsong_workdir(),

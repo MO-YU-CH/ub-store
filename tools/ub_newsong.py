@@ -702,7 +702,8 @@ def plan_slot_map(charts, slot=None) -> dict:
 def build_new_ifs(src_ifs: str, mcz: str, diff: int, slots,
                   out_path: str, hold_policy: str = "split",
                   own_audio: bool = False, audio_bytes=None, audio_label=None,
-                  preview_ms=None, on_progress=None, slot_map=None) -> dict:
+                  preview_ms=None, on_progress=None, slot_map=None,
+                  native_eve=None, audio_limit=None) -> dict:
     """克隆 src_ifs -> out_path，替换谱面成员。
 
     own_audio=True 时**同时把音频成员换成谱面自带音源**（默认 48kHz 立体声、
@@ -719,10 +720,28 @@ def build_new_ifs(src_ifs: str, mcz: str, diff: int, slots,
         raise ValueError("--diff 越界：%d（共 %d 个）" % (diff, len(charts)))
     chart = charts[diff]
 
+    native = None
+    if native_eve is not None:
+        from ub_mobile import eve_events
+        if len(charts) != 1:
+            raise ValueError("原始 EVE 只能与单谱面导入文件一起使用。")
+        parsed = eve_events(native_eve)
+        if native_eve.startswith(b'\xef\xbb\xbf'):
+            native_eve = native_eve[3:]
+        count = sum(cmd == UC.CMD_PLAY for _, cmd, _ in parsed)
+        holds = sum(cmd == UC.CMD_LONG for _, cmd, _ in parsed)
+        end = max((tick for tick, cmd, _ in parsed if cmd == UC.CMD_END), default=0)
+        native = native_eve, UC.ConvertStats(notes_in=count + holds, taps=count,
+                                           longs_total=holds, longs_kept=holds,
+                                           eve_bytes=len(native_eve), end_tick=end,
+                                           duration_ticks=parsed[-1][0], policy='native')
+
     def eve_of(d: int):
         if not (0 <= d < len(charts)):
             raise ValueError("slot_map 指向越界的难度下标：%d（共 %d 个）"
                              % (d, len(charts)))
+        if native is not None:
+            return native
         # ★ 必须应用 Malody 的 bgm_offset：谱面 meta 里的音源偏移表示
         #   "音频相对第 0 拍的起始位置"，不应用的话音符会比音乐晚一截
         #   （用户反馈"音乐开始太早 / 谱面对不上"就是这个原因）。
@@ -777,6 +796,9 @@ def build_new_ifs(src_ifs: str, mcz: str, diff: int, slots,
             on_progress(0.05, "解码自带音源…")
         pcm = UA.decode_to_pcm(audio_bytes, rate=48000, channels=2)
         frames = UA.pcm_frames(pcm, 2)
+        if audio_limit is not None and frames + UA.BMP_DATA_OFFSET > audio_limit:
+            raise ValueError("音源编码后会超过当前实机的 %.2f MiB 背景音乐上限。"
+                             % (audio_limit / (1 << 20)))
         pv = UA.make_preview(pcm, 2, 48000, pm)
         if on_progress:
             on_progress(0.20, "编码 OKI4S（%d 帧 / %.1fs）…" % (frames, frames / 48000.0))
@@ -1427,6 +1449,13 @@ def install(plan, apply=False, workdir=None, on_progress=None):
     for c in plan["table_changes"]:
         backups[c["path"]] = _backup(workdir, stamp, c["path"])
 
+    native_eve = None
+    if plan.get("native_eve_path"):
+        with open(plan["native_eve_path"], "rb") as stream:
+            native_eve = stream.read((1 << 20) + 1)
+        if hashlib.sha256(native_eve).hexdigest() != plan.get("native_eve_sha256"):
+            raise ValueError("移动端原谱已修改，请重新生成安装计划。")
+
     # ---- 2. 写新文件 ----
     written = []
     details = {}
@@ -1439,7 +1468,8 @@ def install(plan, apply=False, workdir=None, on_progress=None):
                 own_audio=bool(plan.get("own_audio")),
                 preview_ms=plan.get("preview_ms"),
                 on_progress=on_progress,
-                slot_map=plan.get("slot_map"))
+                slot_map=plan.get("slot_map"),
+                native_eve=native_eve, audio_limit=plan.get("audio_limit"))
         elif f["kind"] == "tex":
             details["tex"] = build_new_tex(f["from"], mid, plan.get("jacket"), f["path"])
         elif f["kind"] == "mdl":

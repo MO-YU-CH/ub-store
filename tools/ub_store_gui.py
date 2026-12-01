@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import queue
 import sys
 import threading
@@ -30,6 +31,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import ub_store as S
+from ub_mobile_gui import MobilePage
+import ub_preview as Preview
 try:
     import ub_update as U                  # 自更新模块（源码模式可能缺，容错）
 except Exception:                                        # noqa: BLE001
@@ -53,7 +56,7 @@ except Exception:                                        # noqa: BLE001
 #: TkDefaultFont 走，写死最可靠。注册失败时这个族名不存在，tkinter 会自动回退。
 UI_FONT = FONT.FONT_FAMILY if FONT is not None else ""
 
-APP_TITLE = "jubeat 自制谱商店 — Malody 谱库 → 下载 → 装进 jubeat"
+APP_TITLE = "jubeat 谱库与更新器"
 DISCLAIMER = (
     "【免责声明】\n\n"
     "1. 本工具仅用于个人学习与本地游戏研究；谱面、曲目、曲绘的版权归原作者与版权方所有，\n"
@@ -68,17 +71,17 @@ DISCLAIMER = (
 
 # ---- 深色主题色板 ----
 C = {
-    "bg": "#1e2027", "bg2": "#262933", "bg3": "#2f3340",
-    "fg": "#e6e8ee", "fg_dim": "#9aa0ad", "accent": "#4f9cf9",
-    "accent2": "#3fb37f", "danger": "#e06c75", "warn": "#e5c07b",
-    "border": "#3a3f4b",
+    "bg": "#111820", "bg2": "#19242e", "bg3": "#253543",
+    "fg": "#eff5f6", "fg_dim": "#a5b6c4", "accent": "#65d6d0",
+    "accent2": "#a4e887", "danger": "#de6c80", "warn": "#eac483",
+    "border": "#344958",
 }
 
 # ---- 卡片尺寸 ----
 GRID_PAD = 10
-CARD_W = 168
-CARD_H = 252
-COVER = 150
+CARD_W = 184
+CARD_H = 266
+COVER = 164
 
 
 def _short_text(text, n):
@@ -557,7 +560,7 @@ class StoreGUI:
             #   会被 ctypes 当成 int 截断，回调直接报 "Exception ignored"。
             CB = (ctypes.c_void_p if ctypes.sizeof(ctypes.c_void_p) == 8
                   else ctypes.c_long)
-            user32.CallWindowProcW.restype = CB
+            user32.CallWindowProcW.restype = LRESULT
             user32.CallWindowProcW.argtypes = [CB, wintypes.HWND, ctypes.c_uint,
                                                wintypes.WPARAM, wintypes.LPARAM]
             # DragQueryFileW 也要声明，避免参数被当 int
@@ -653,9 +656,9 @@ class StoreGUI:
         st.configure("TButton", background=C["bg3"], foreground=C["fg"],
                      borderwidth=0, padding=(10, 6))
         st.map("TButton", background=[("active", C["accent"])],
-               foreground=[("active", "#ffffff")])
-        st.configure("Accent.TButton", background=C["accent"], foreground="#ffffff")
-        st.map("Accent.TButton", background=[("active", "#6fb0ff")])
+               foreground=[("active", C["bg"])])
+        st.configure("Accent.TButton", background=C["accent"], foreground=C["bg"])
+        st.map("Accent.TButton", background=[("active", "#9ee9e3")])
         st.configure("Danger.TButton", background=C["danger"], foreground="#ffffff")
         st.map("Danger.TButton", background=[("active", "#f0808a")])
         st.configure("TEntry", fieldbackground=C["bg2"], foreground=C["fg"],
@@ -667,6 +670,11 @@ class StoreGUI:
                      padding=(16, 8))
         st.map("TNotebook.Tab", background=[("selected", C["bg2"])],
                foreground=[("selected", C["accent"])])
+        st.configure("Treeview", background=C["bg2"], fieldbackground=C["bg2"],
+                     foreground=C["fg"], rowheight=30)
+        st.configure("Treeview.Heading", background=C["bg3"], foreground=C["fg"])
+        st.map("Treeview", background=[("selected", C["bg3"])],
+               foreground=[("selected", C["accent"])])
         st.configure("TCheckbutton", background=C["bg"], foreground=C["fg"])
         st.map("TCheckbutton", background=[("active", C["bg"])])
         st.configure("TProgressbar", background=C["accent2"],
@@ -676,6 +684,7 @@ class StoreGUI:
         m = tk.Menu(self.root)
         fm = tk.Menu(m, tearoff=0)
         fm.add_command(label="导入谱面文件…", command=self.import_charts)
+        fm.add_command(label="预览谱面文件…", command=self.choose_preview_file)
         fm.add_command(label="导入官方更新包…", command=self.import_pack)
         fm.add_separator()
         fm.add_command(label="扫描导入目录", command=self.scan_import_dir)
@@ -710,17 +719,29 @@ class StoreGUI:
     # ---- 布局 ----
     def _build(self):
         self.status = tk.StringVar(value="就绪")
+        header = tk.Frame(self.root, bg=C["bg2"])
+        header.pack(fill="x", padx=12, pady=(12, 8))
+        tk.Label(header, text=APP_TITLE, bg=C["bg2"], fg=C["fg"],
+                 font=(UI_FONT, 19, "bold")).pack(side="left", padx=14, pady=12)
+        ttk.Button(header, text="应用更新包", style="Accent.TButton",
+                   command=self.import_pack).pack(side="right", padx=(8, 12))
+        ttk.Button(header, text="导入谱面", command=self.import_charts).pack(side="right")
         self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill="both", expand=True, padx=10, pady=(10, 0))
+        self.notebook.pack(fill="both", expand=True, padx=12)
         self.tab_browse = ttk.Frame(self.notebook)
+        self.tab_mobile = ttk.Frame(self.notebook)
         self.tab_downloaded = ttk.Frame(self.notebook)
         self.tab_installed = ttk.Frame(self.notebook)
         self.tab_account = ttk.Frame(self.notebook)
-        self.notebook.add(self.tab_browse, text="谱库浏览")
+        self.notebook.add(self.tab_browse, text="Malody 谱库")
+        self.notebook.add(self.tab_mobile, text="jubeat Lab.")
         self.notebook.add(self.tab_downloaded, text="已下载")
-        self.notebook.add(self.tab_installed, text="已装自制谱")
-        self.notebook.add(self.tab_account, text="登录")
+        self.notebook.add(self.tab_installed, text="已安装")
+        self.notebook.add(self.tab_account, text="账号")
         self._build_browse(self.tab_browse)
+        self.mobile_page = MobilePage(self.tab_mobile, self.root, self.async_, C, S.cache_dir,
+                                      self.set_status,
+                                      lambda: self.notebook.select(self.tab_downloaded))
         self._build_downloaded(self.tab_downloaded)
         self._build_installed(self.tab_installed)
         self._build_account(self.tab_account)
@@ -754,11 +775,11 @@ class StoreGUI:
         top = ttk.Frame(root)
         top.pack(fill="x", padx=8, pady=8)
 
-        ttk.Label(top, text="每页:").pack(side="left")
+        ttk.Label(top, text="每页").pack(side="left")
         self.var_count = tk.StringVar(value="30")
         ttk.Combobox(top, textvariable=self.var_count, width=5, state="readonly",
                      values=["15", "30", "50"]).pack(side="left", padx=(4, 12))
-        ttk.Label(top, text="本地过滤:").pack(side="left")
+        ttk.Label(top, text="筛选谱库").pack(side="left")
         self.var_filter = tk.StringVar()
         e = ttk.Entry(top, textvariable=self.var_filter, width=26)
         e.pack(side="left", padx=(4, 4))
@@ -787,8 +808,6 @@ class StoreGUI:
             bar, text="批量下载(0)", style="Accent.TButton",
             command=self.batch_download_browse)
         self.btn_batch_download.pack(side="left", padx=(12, 4))
-        ttk.Label(bar, text="（勾选卡片左上角方框后点按钮；一次拉整页会串行下载，较慢）",
-                  style="Dim.TLabel").pack(side="left", padx=8)
 
         mid = ttk.Frame(root)
         mid.pack(fill="both", expand=True, padx=8)
@@ -810,9 +829,8 @@ class StoreGUI:
         ttk.Button(side, text="下载选中谱面", style="Accent.TButton",
                    command=self.download_selected).pack(fill="x", padx=10,
                                                         pady=(0, 6))
-        ttk.Button(side, text="去【已下载】页",
-                   command=lambda: self.notebook.select(
-                       self.tab_downloaded)).pack(fill="x", padx=10, pady=(0, 10))
+        ttk.Button(side, text="预览已下载谱面", command=self.preview_browse_selection).pack(
+            fill="x", padx=10, pady=(0, 10))
 
         nav = ttk.Frame(root)
         nav.pack(fill="x", padx=8, pady=8)
@@ -822,10 +840,6 @@ class StoreGUI:
         ttk.Label(nav, textvariable=self.var_page).pack(side="left", padx=12)
         ttk.Button(nav, text="下一页 →",
                    command=lambda: self.change_page(1)).pack(side="left")
-        ttk.Label(nav, text="(增量拉取：先拉一批，点【下一页】不够时再拉下一批；"
-                            "商店谱面 + 公开谱面双来源合并去重；"
-                            "「只要纯 Pad(ub)」可切换)",
-                  style="Dim.TLabel").pack(side="left", padx=12)
 
         self.progress = ttk.Progressbar(root, mode="determinate", maximum=100)
         self.progress.pack(fill="x", padx=8, pady=(0, 8))
@@ -1806,6 +1820,53 @@ class StoreGUI:
     def on_downloaded_select(self, item, _idx=None):
         self.selected_downloaded = item
 
+    def preview_file(self, path, title=None, audio=None):
+        path = Path(path)
+        self.set_status("正在读取谱面…")
+
+        def done(timelines):
+            self.set_status("已打开谱面预览")
+            Preview.Player(self.root, title or path.stem, timelines, C, audio)
+
+        def fail(error):
+            self.set_status("谱面预览失败")
+            messagebox.showerror("谱面预览", str(error), parent=self.root)
+
+        self.async_.run(lambda: Preview.load_file(path), done, fail)
+
+    def choose_preview_file(self):
+        path = filedialog.askopenfilename(parent=self.root, title="打开谱面预览",
+                                         filetypes=[("谱面", "*.mc *.mcz *.eve *.txt *.ifs")])
+        if path:
+            self.preview_file(path)
+
+    def preview_downloaded(self, item):
+        original = Path(item["dir"]) / "chart.eve"
+        path = original if original.is_file() else item.get("mc")
+        if path:
+            self.preview_file(path, item.get("title"), item.get("audio"))
+
+    def preview_browse_selection(self):
+        item = self.selected_row or {}
+        cid = str(item.get("cid") or (item.get("id") if not item.get("sid") else "") or "")
+        if cid.isdigit():
+            card = S.chart_card(str(Path(S.cache_dir()) / cid))
+            if card.get("mc"):
+                self.preview_downloaded(card)
+                return
+        messagebox.showinfo("谱面预览", "下载谱面后，可以在【已下载】中打开预览。", parent=self.root)
+
+    def preview_installed(self, item):
+        game = self.game_dir
+        mid = str(item.get("music_id") or "")
+        if game and mid.isdigit():
+            folder = Path(game) / "data_mods" / "omnimix" / "ifs_pack" / ("d%d" % (int(mid) // 10))
+            path = folder / (mid + "_msc.ifs")
+            if path.is_file():
+                self.preview_file(path, item.get("title"))
+                return
+        messagebox.showinfo("谱面预览", "在当前游戏目录中找不到这首歌的谱面文件。", parent=self.root)
+
     def reload_downloaded(self):
         self.set_status("正在读取已下载谱面…")
 
@@ -1849,6 +1910,8 @@ class StoreGUI:
             ttk.Button(row, text="一键安装", style="Accent.TButton",
                        command=lambda it=item: self.one_click_install_card(
                            it)).pack(side="left", fill="x", expand=True)
+        ttk.Button(row, text="预览", command=lambda it=item: self.preview_downloaded(it)).pack(
+            side="left", fill="x", expand=True)
         # 【删除】= 只清本地下载文件（不同于"卸载"= 从游戏移除）
         ttk.Button(row, text="删除", style="Danger.TButton",
                    command=lambda it=item: self.delete_card(it)).pack(
@@ -2351,8 +2414,10 @@ class StoreGUI:
 
     def _footer_installed(self, item, parent):
         mid = item.get("music_id")
+        ttk.Button(parent, text="预览", command=lambda it=item: self.preview_installed(it)).pack(
+            side="left", fill="x", expand=True)
         ttk.Button(parent, text="卸载", style="Danger.TButton",
-                   command=lambda m=mid: self.uninstall_card(m)).pack(fill="x")
+                   command=lambda m=mid: self.uninstall_card(m)).pack(side="left", fill="x", expand=True)
 
     def open_backup_dir(self):
         d = (self.selected_installed or {}).get("backup_dir")

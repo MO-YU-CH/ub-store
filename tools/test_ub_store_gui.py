@@ -193,9 +193,9 @@ class GUIBase(unittest.TestCase):
 class TestStartup(GUIBase):
     def test_boots_without_exception(self):
         app = self.make_app()
-        self.assertEqual(len(app.notebook.tabs()), 4)
+        self.assertEqual(len(app.notebook.tabs()), 5)
         names = [app.notebook.tab(t, "text") for t in app.notebook.tabs()]
-        self.assertEqual(names, ["谱库浏览", "已下载", "已装自制谱", "登录"])
+        self.assertEqual(names, ["Malody 谱库", "jubeat Lab.", "已下载", "已安装", "账号"])
 
     def test_selftest_cli_ok(self):
         # main(--selftest) 在无 mainloop 情况下建窗退出
