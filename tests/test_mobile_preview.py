@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
+from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import ub_chart as uc
@@ -47,6 +48,26 @@ class MobilePreviewTests(unittest.TestCase):
             self.assertAlmostEqual(before.end, after.end)
             self.assertEqual((before.panel, before.tail), (after.panel, after.tail))
         self.assertEqual(str(location), mobile.save_download(entry, self.root / 'cache'))
+        cached = mobile.saved_lab_charts(self.root / 'cache')['44325384']
+        self.assertEqual(cached.source, str(location / 'chart.eve'))
+
+    def test_packed_audio_opens_automatically_and_cleans_up(self):
+        packed = self.root / 'embedded.mcz'
+        mc = {'meta': {'mode': 4, 'song': {'title': 'Test', 'file': 'full.ogg'}},
+              'time': [{'beat': [0, 0, 1], 'bpm': 120}],
+              'note': [{'beat': [0, 0, 1], 'index': 3}]}
+        with ZipFile(packed, 'w') as archive:
+            archive.writestr('demo.mc', json.dumps(mc))
+            archive.writestr('other.wav', b'RIFFTESTWAVE')
+            archive.writestr('song/full.ogg', b'OggS' + b'x' * 80)
+        with patch.object(preview.audio_tools, 'decode_to_pcm', return_value=b'\0' * 8) as decode:
+            player = preview.prepare_file(packed, self.root / 'preview', 'song/full.ogg')
+        sound, label = player.sounds[0]
+        self.assertEqual(label, 'full.ogg')
+        self.assertTrue(sound.is_file())
+        self.assertTrue(decode.call_args[0][0].startswith(b'OggS'))
+        player.close()
+        self.assertFalse(sound.exists())
 
     def test_https_catalog_resolves_chart_and_reads_no_session_credentials(self):
         listing = json.dumps({'version': 1, 'charts': [
@@ -126,6 +147,37 @@ class MobilePreviewTests(unittest.TestCase):
             _, used_proxy = lab.detail('15462633', proxy='http://127.0.0.1:12345')
         self.assertTrue(used_proxy)
         explicit.assert_called_once()
+
+    def test_public_catalog_follows_matching_pagination_and_deduplicates(self):
+        from lxml import etree
+
+        def card(lab_id):
+            return ('<div class="fumen_container"><a href="./fumen_detail.html?sid=%s">Song</a></div>'
+                    % lab_id)
+
+        first = (card('12345678') + '<a href="?t=0&amp;k=3&amp;page=2">next</a>'
+                 '<a href="https://example.test/game/jubeat/lab/p/ranking.html?t=0&amp;k=3&amp;page=2">offsite</a>')
+        second = card('12345678') + card('12345679')
+        levels = card('12345679') + card('12345680')
+        client = mobile.LabClient()
+
+        def get_page(url, proxy):
+            if 'level=10' in url:
+                body = levels
+            elif 'page=2' in url:
+                body = second
+            elif url == mobile.LAB_RANKING:
+                body = first
+            else:
+                body = '<p>empty</p>'
+            return etree.HTML(body), True
+
+        with patch.object(client, '_page', side_effect=get_page) as fetch, patch.object(mobile, 'sleep'):
+            rows, proxied = client.public_catalog()
+        self.assertTrue(proxied)
+        self.assertEqual([e.lab_id for e in rows], ['12345678', '12345679', '12345680'])
+        self.assertEqual(fetch.call_count, 12)
+        self.assertTrue(all(c[0][0].startswith('https://p.eagate.573.jp/') for c in fetch.call_args_list))
 
     def test_lab_does_not_retry_http_refusals_as_transport_failures(self):
         error = HTTPError(mobile.LAB_RANKING, 403, 'Forbidden', {}, None)

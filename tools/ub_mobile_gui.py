@@ -1,5 +1,7 @@
 """Mobile chart source tab for the existing Tkinter application."""
 
+from dataclasses import replace
+from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import webbrowser
@@ -10,15 +12,19 @@ import ub_preview as preview
 
 class MobilePage:
     def __init__(self, parent, root, runner, colors, cache, status, open_downloads,
-                 read_proxy, configure_proxy):
+                 read_proxy, configure_proxy, game_dir, preview_dir):
         self.root, self.runner, self.colors = root, runner, colors
         self.cache, self.status, self.open_downloads = cache, status, open_downloads
         self.lab = mobile.LabClient()
         self.read_proxy = read_proxy
+        self.game_dir, self.preview_dir = game_dir, preview_dir
         self.entries = []
         self.visible = []
         self.request = 0
-        self.official_entries = mobile.bundled_lab_entries()
+        self.downloaded = mobile.saved_lab_charts(cache())
+        self.linked = {}
+        self.official_entries = {e.lab_id: e for e in mobile.bundled_lab_entries()}
+        self.official_entries.update(self.downloaded)
         self.custom_entries = []
         self.source_label = '内置公开目录'
         self.official_mode = True
@@ -32,9 +38,9 @@ class MobilePage:
         self.official_pick.pack(side='left')
         self.custom_pick = ttk.Button(modes, text='自定义来源', command=self._show_custom)
         self.custom_pick.pack(side='left', padx=6)
-        ttk.Button(modes, text='官网完整搜索', command=lambda: self._official('')).pack(side='right')
+        ttk.Button(modes, text='官网搜索', command=lambda: self._official('')).pack(side='right')
         ttk.Button(modes, text='代理设置', command=configure_proxy).pack(side='right', padx=6)
-        self.refresh = ttk.Button(modes, text='刷新官方榜单', command=self.refresh_official)
+        self.refresh = ttk.Button(modes, text='同步公开目录', command=self.refresh_official)
         self.refresh.pack(side='right', padx=6)
 
         self.custom = ttk.Frame(page)
@@ -59,13 +65,15 @@ class MobilePage:
         query = ttk.Entry(self.commands, textvariable=self.query, width=26)
         query.pack(side='left')
         query.bind('<Return>', self._open_query)
+        self.online_search = ttk.Button(self.commands, text='在 Lab. 按曲名搜索', command=self._open_query)
+        self.online_search.pack(side='left', padx=8)
 
         body = ttk.Frame(page)
         body.pack(fill='both', expand=True)
-        columns = ('title', 'chart_title', 'artist', 'author', 'difficulty', 'lab_id')
+        columns = ('title', 'chart_title', 'artist', 'author', 'difficulty', 'lab_id', 'source')
         self.table = ttk.Treeview(body, columns=columns, show='headings', selectmode='browse')
-        labels = ('曲名', '谱面名', '艺人', '作者', '难度', 'Lab. ID')
-        for key, label, width in zip(columns, labels, (228, 145, 145, 108, 70, 90)):
+        labels = ('曲名', '谱面名', '艺人', '作者', '难度', 'Lab. ID', '谱面文件')
+        for key, label, width in zip(columns, labels, (206, 125, 125, 98, 65, 83, 88)):
             self.table.heading(key, text=label, anchor='w')
             self.table.column(key, width=width, stretch=key in ('title', 'artist'))
         scroll = ttk.Scrollbar(body, orient='vertical', command=self.table.yview)
@@ -84,65 +92,98 @@ class MobilePage:
         self.file_actions = ttk.Frame(self.footer)
         self.preview = ttk.Button(self.file_actions, text='预览谱面', command=self._preview, state='disabled')
         self.preview.pack(side='right')
-        self.save = ttk.Button(self.file_actions, text='加入已下载', style='Accent.TButton', command=self._save, state='disabled')
+        self.save = ttk.Button(self.file_actions, text='下载谱面', style='Accent.TButton', command=self._save, state='disabled')
         self.save.pack(side='right', padx=8)
         self.attach = ttk.Button(self.file_actions, text='配音频并加入', command=self._add_audio, state='disabled')
         self.attach.pack(side='right')
+        self.associate = ttk.Button(self.file_actions, text='关联谱面…', command=self._associate, state='disabled')
+        self.associate.pack(side='right', padx=(0, 8))
+        self.file_actions.pack(side='right')
         self._show_official()
 
     def activate(self):
         if not self.activated:
             self.activated = True
             if self.official_mode:
-                self.refresh_official()
+                self.refresh_official(complete=False)
 
     def _show_official(self):
         if not self.official_mode:
             self.request += 1
         self.official_mode = True
         self.custom.pack_forget()
-        self.file_actions.pack_forget()
         self.refresh.configure(state='normal')
+        self.online_search.configure(state='normal')
         self.official_pick.configure(style='Accent.TButton')
         self.custom_pick.configure(style='TButton')
-        self.entries = self.official_entries
-        self._render()
+        self._show_official_entries()
 
     def _show_custom(self):
         if self.official_mode:
             self.request += 1
         self.official_mode = False
         self.custom.pack(fill='x', before=self.commands)
-        self.file_actions.pack(side='right')
         self.refresh.configure(state='disabled')
+        self.online_search.configure(state='disabled')
         self.official_pick.configure(style='TButton')
         self.custom_pick.configure(style='Accent.TButton')
         self.entries = self.custom_entries
         self._render()
 
-    def refresh_official(self):
+    def _show_official_entries(self):
+        self.entries = []
+        for lab_id, entry in self.official_entries.items():
+            source = self.linked.get(lab_id) or self.downloaded.get(lab_id)
+            self.entries.append(replace(entry, source=source.source, audio=source.audio) if source else entry)
+        self._render()
+
+    def refresh_official(self, complete=True, title=''):
         self.request += 1
         key = self.request
         self.refresh.configure(state='disabled')
-        self.status('正在读取 Lab. 官方榜单…')
+        self.online_search.configure(state='disabled')
+        self.status('正在读取 Lab. 官方公开谱面…')
         proxy = self.read_proxy()
+
+        def update(entries, pages, total):
+            if key == self.request:
+                self.official_entries.update((entry.lab_id, entry) for entry in entries)
+                self.source_label = 'Konami 公开目录 · 同步中'
+                self._show_official_entries()
+                self.status('已读取 %d 页、%d 份谱面…' % (pages, total))
+
+        def on_page(entries, pages, total):
+            self.runner.q.put((update, (entries, pages, total), {}))
+
+        def enable():
+            self.refresh.configure(state='normal')
+            self.online_search.configure(state='normal')
 
         def done(result):
             if key == self.request:
                 entries, proxied = result
-                self.official_entries = entries
-                self.source_label = 'Konami 在线 · ' + ('代理' if proxied else '默认网络')
-                self.refresh.configure(state='normal')
-                self.entries = entries
-                self._render()
-                self.status('已连接 Konami，读取 %d 份官方谱面' % len(entries))
+                self.official_entries.update((entry.lab_id, entry) for entry in entries)
+                self.source_label = 'Konami 公开目录 · ' + ('代理' if proxied else '默认网络')
+                enable()
+                self._show_official_entries()
+                self.status('本次读取 %d 份 Lab. 公开谱面' % len(entries))
 
         def fail(exc):
             if key == self.request:
-                self.refresh.configure(state='normal')
-                self.status('%s 当前显示已有目录。' % exc)
+                enable()
+                self.source_label = 'Konami 公开目录 · 同步中断'
+                self._show_official_entries()
+                self.status('%s 已保留读取到的条目。' % exc)
 
-        self.runner.run(lambda: self.lab.catalog(proxy), done, fail)
+        def work():
+            cancelled = lambda: key != self.request
+            if title:
+                return self.lab.search_song(title, proxy, on_page, cancelled)
+            if complete:
+                return self.lab.public_catalog(proxy, on_page, cancelled)
+            return self.lab.catalog(proxy)
+
+        self.runner.run(work, done, fail)
 
     def _choose_file(self):
         path = filedialog.askopenfilename(parent=self.root, title='选择已解码的移动端谱面或目录 JSON',
@@ -172,6 +213,12 @@ class MobilePage:
         def done(result):
             entry, _ = result
             self.status('已从 Konami 读取谱面 %s' % entry.lab_id)
+            self.official_entries[entry.lab_id] = entry
+            if self.official_mode:
+                self.query.set(entry.lab_id)
+                self._show_official_entries()
+                if self.visible:
+                    self.table.selection_set('0')
             dialog = tk.Toplevel(self.root)
             dialog.title('Konami 谱面详情')
             dialog.transient(self.root)
@@ -182,6 +229,9 @@ class MobilePage:
                            '作者 ' + entry.author if entry.author else '',
                            '难度 ' + entry.difficulty if entry.difficulty else '', 'Lab ID ' + entry.lab_id)))
             ttk.Label(content, text=info, wraplength=410).pack(anchor='w', pady=12)
+            if entry.lab_id not in self.linked and entry.lab_id not in self.downloaded:
+                ttk.Label(content, text='官网详情提供目录信息。已有 .eve 或 .txt 时，可在谱库中关联并预览。',
+                          wraplength=410).pack(anchor='w', pady=(0, 10))
             ttk.Button(content, text='在官网打开', command=lambda: webbrowser.open(url)).pack(side='left')
             ttk.Button(content, text='关闭', command=dialog.destroy).pack(side='right', padx=(10, 0))
 
@@ -198,6 +248,10 @@ class MobilePage:
         def done(entries):
             if key == self.request:
                 self.custom_entries = entries
+                self.linked.update((entry.lab_id, entry) for entry in entries if entry.lab_id)
+                for entry in entries:
+                    if entry.lab_id and entry.lab_id not in self.official_entries:
+                        self.official_entries[entry.lab_id] = entry
                 self.entries = entries
                 self._render()
                 self.status('已加载 %d 份移动端谱面' % len(entries))
@@ -206,13 +260,18 @@ class MobilePage:
                         lambda exc: self._error(exc) if key == self.request else None)
 
     def _render(self):
+        selected = self._selected()
         text = self.query.get().strip().casefold()
         self.visible = [e for e in self.entries if not text or text in ' '.join(
             (e.title, e.chart_title, e.artist, e.author, e.difficulty, e.lab_id)).casefold()]
         self.table.delete(*self.table.get_children())
         for i, e in enumerate(self.visible):
             self.table.insert('', 'end', iid=str(i), values=(e.title, e.chart_title, e.artist, e.author,
-                                                               e.difficulty, e.lab_id))
+                                                               e.difficulty, e.lab_id,
+                                                               '可预览' if e.source else '仅目录'))
+            if selected and ((e.lab_id and e.lab_id == selected.lab_id)
+                             or (e.source and e.source == selected.source)):
+                self.table.selection_set(str(i))
         label = self.source_label if self.official_mode else '自定义来源'
         self.count.configure(text='%s · %d / %d' % (label, len(self.visible), len(self.entries)))
         self._sync()
@@ -226,6 +285,7 @@ class MobilePage:
         for button in (self.preview, self.save, self.attach):
             button.configure(state='normal' if entry and entry.source else 'disabled')
         self.details.configure(state='normal' if entry and entry.lab_id else 'disabled')
+        self.associate.configure(state='normal' if self.official_mode and entry and entry.lab_id else 'disabled')
 
     def _open_details(self):
         entry = self._selected()
@@ -236,27 +296,46 @@ class MobilePage:
         text = self.query.get().strip()
         if (len(text) == 8 and text.isascii() and text.isdigit()) or '://' in text:
             self._official(text)
+        elif text and self.official_mode and not self.online_search.instate(['disabled']):
+            self.refresh_official(title=text)
 
     def _open_selected(self):
-        if self.official_mode:
-            self._open_details()
-        else:
+        entry = self._selected()
+        if entry and entry.source:
             self._preview()
+        elif self.official_mode:
+            self._open_details()
+
+    def _associate(self):
+        entry = self._selected()
+        if not entry or not entry.lab_id:
+            return
+        file = filedialog.askopenfilename(parent=self.root, title='关联已取得的 Lab. 谱面文件',
+                                         filetypes=[('已解码谱面', '*.eve *.txt')])
+        if file:
+            linked = replace(entry, source=str(Path(file).resolve()), audio='')
+
+            def done(_):
+                self.linked[entry.lab_id] = linked
+                if self.official_mode:
+                    self._show_official_entries()
+                self.status('已关联 Lab. 谱面 · ' + entry.title)
+
+            self.runner.run(lambda: mobile.fetch_chart(linked), done, self._error)
 
     def _preview(self):
         entry = self._selected()
         if entry is None or not entry.source:
             return
         self.status('正在读取移动端谱面…')
+        game = self.game_dir()
 
         def work():
-            events, _ = mobile.fetch_chart(entry)
-            return preview.from_eve(events, entry.difficulty), mobile.local_audio(entry)
+            return preview.prepare_mobile(entry, self.preview_dir)
 
-        def done(result):
-            timeline, song = result
+        def done(playback):
             self.status('已打开谱面预览')
-            preview.Player(self.root, entry.title, [timeline], self.colors, song)
+            preview.Player(self.root, entry.title, playback, self.colors, game, self.runner)
 
         self.runner.run(work, done, self._error)
 
@@ -270,13 +349,21 @@ class MobilePage:
         entry = self._selected()
         if entry is None or not entry.source:
             return
-        self.status('正在加入已下载…')
+        self.status('正在下载谱面…')
+        cache = self.cache()
 
-        def done(_):
+        def done(downloaded):
+            self.downloaded = downloaded
+            if self.official_mode:
+                self._show_official_entries()
             self.status('已加入已下载 · ' + entry.title)
             self.open_downloads()
 
-        self.runner.run(lambda: mobile.save_download(entry, self.cache(), audio), done, self._error)
+        def work():
+            mobile.save_download(entry, cache, audio)
+            return mobile.saved_lab_charts(cache)
+
+        self.runner.run(work, done, self._error)
 
     def _error(self, exc):
         self.status('移动端谱面处理失败')

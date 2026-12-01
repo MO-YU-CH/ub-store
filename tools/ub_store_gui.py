@@ -744,7 +744,8 @@ class StoreGUI:
         self.mobile_page = MobilePage(self.tab_mobile, self.root, self.async_, C, S.cache_dir,
                                       self.set_status,
                                       lambda: self.notebook.select(self.tab_downloaded),
-                                      lambda: self.cfg.get("proxy"), self.choose_proxy)
+                                      lambda: self.cfg.get("proxy"), self.choose_proxy,
+                                      lambda: self.game_dir, Path(S.DATA_DIR) / "preview")
         self._build_downloaded(self.tab_downloaded)
         self._build_installed(self.tab_installed)
         self._build_account(self.tab_account)
@@ -1825,17 +1826,19 @@ class StoreGUI:
 
     def preview_file(self, path, title=None, audio=None):
         path = Path(path)
+        game = self.game_dir
+        workdir = Path(S.DATA_DIR) / "preview"
         self.set_status("正在读取谱面…")
 
-        def done(timelines):
+        def done(playback):
             self.set_status("已打开谱面预览")
-            Preview.Player(self.root, title or path.stem, timelines, C, audio)
+            Preview.Player(self.root, title or path.stem, playback, C, game, self.async_)
 
         def fail(error):
             self.set_status("谱面预览失败")
             messagebox.showerror("谱面预览", str(error), parent=self.root)
 
-        self.async_.run(lambda: Preview.load_file(path), done, fail)
+        self.async_.run(lambda: Preview.prepare_file(path, workdir, audio), done, fail)
 
     def choose_preview_file(self):
         path = filedialog.askopenfilename(parent=self.root, title="打开谱面预览",

@@ -7,9 +7,9 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
-import shutil
 import tempfile
-from urllib.parse import parse_qs, urljoin, urlsplit
+from time import sleep
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
@@ -24,6 +24,7 @@ _LAB_SHARE_PATH = '/game/jubeat/lab/fumen.html'
 _EVENT = re.compile(rb'\s*[0-9]+\s*,\s*(?:END|MEASURE|HAKU|PLAY|LONG|TEMPO)\s*,\s*-?[0-9]+\s*')
 _CHART_LIMIT = 1 << 20
 _CATALOG_LIMIT = 4 << 20
+_AUDIO_LIMIT = 80 << 20
 _AUDIO_SUFFIXES = {'.wav', '.ogg', '.mp3', '.flac', '.m4a', '.aac', '.opus'}
 
 
@@ -113,6 +114,41 @@ def _lab_entry(node, lab_id):
                  level.group(1).replace('_', '.') if level else '', lab_id, chart_title=label)
 
 
+def _lab_entries(page, base):
+    rows = {}
+    for card in _lab_nodes(page, 'fumen_container'):
+        for link in card.xpath('.//a/@href'):
+            url = urljoin(base, link)
+            if urlsplit(url).path != urlsplit(LAB_DETAIL).path:
+                continue
+            try:
+                lab_id = lab_page(url).rsplit('=', 1)[1]
+            except ValueError:
+                continue
+            rows.setdefault(lab_id, _lab_entry(card, lab_id))
+            break
+    return list(rows.values())
+
+
+def _next_public_page(page, url):
+    current = urlsplit(url)
+    criteria = parse_qs(current.query)
+    index = int(criteria.pop('page', ['1'])[0])
+    candidates = []
+    for href in page.xpath('//a[@href]/@href'):
+        target = urljoin(url, href)
+        parsed = urlsplit(target)
+        if (parsed.scheme, parsed.netloc, parsed.path) != (current.scheme, current.netloc, current.path):
+            continue
+        params = parse_qs(parsed.query)
+        number = params.pop('page', [''])[0]
+        # 榜单首页隐含默认排序，实际翻页链接会把这些参数写出来。
+        expected = criteria or ({'t': ['0'], 'k': ['3']} if url == LAB_RANKING else {})
+        if params == expected and number.isascii() and number.isdigit() and int(number) > index:
+            candidates.append((int(number), target))
+    return min(candidates)[1] if candidates else ''
+
+
 class LabClient:
     """Read public Konami pages over the app proxy or the available default network."""
 
@@ -145,21 +181,54 @@ class LabClient:
 
     def catalog(self, proxy=''):
         page, proxied = self._page(LAB_RANKING, proxy)
-        rows = {}
-        for card in _lab_nodes(page, 'fumen_container'):
-            for link in card.xpath('.//a/@href'):
-                url = urljoin(LAB_RANKING, link)
-                if urlsplit(url).path != urlsplit(LAB_DETAIL).path:
-                    continue
-                try:
-                    lab_id = lab_page(url).rsplit('=', 1)[1]
-                except ValueError:
-                    continue
-                rows.setdefault(lab_id, _lab_entry(card, lab_id))
-                break
+        rows = _lab_entries(page, LAB_RANKING)
         if not rows:
             raise ValueError('Konami 榜单没有返回可识别的谱面。')
+        return rows, proxied
+
+    def _collect(self, urls, proxy, on_page=None, cancelled=None):
+        rows = {}
+        visited = set()
+        proxied = False
+        for url in urls:
+            while url and url not in visited:
+                if cancelled and cancelled():
+                    return list(rows.values()), proxied
+                if visited:
+                    sleep(.35)
+                visited.add(url)
+                page, used_proxy = self._page(url, proxy)
+                proxied = proxied or used_proxy
+                found = _lab_entries(page, url)
+                new = [e for e in found if e.lab_id not in rows]
+                rows.update((e.lab_id, e) for e in new)
+                if on_page:
+                    on_page(new, len(visited), len(rows))
+                url = _next_public_page(page, url) if found else ''
         return list(rows.values()), proxied
+
+    def public_catalog(self, proxy='', on_page=None, cancelled=None):
+        """Enumerate public result pages exposed by the recent ranking and level search."""
+        urls = [LAB_RANKING] + [LAB_SEARCH + '?' + urlencode({'s': 2, 'level': n})
+                               for n in range(1, 11)]
+        rows, proxied = self._collect(urls, proxy, on_page, cancelled)
+        if not rows and not (cancelled and cancelled()):
+            raise ValueError('Konami 没有返回可识别的公开谱面。')
+        return rows, proxied
+
+    def search_song(self, title, proxy='', on_page=None, cancelled=None):
+        page, proxied = self._page(LAB_SEARCH + '?' + urlencode({'s': 0, 'mname': title}), proxy)
+        urls = {}
+        for href in page.xpath('//a[@href]/@href'):
+            parsed = urlsplit(urljoin(LAB_SEARCH, href))
+            values = parse_qs(parsed.query)
+            key = values.get('omid', [''])[0]
+            if (parsed.scheme, parsed.netloc, parsed.path) == ('https', urlsplit(LAB_SEARCH).netloc,
+                                                               urlsplit(LAB_SEARCH).path):
+                if values.get('s') == ['1'] and re.fullmatch(r'[0-9a-f]{40}', key):
+                    urls[key] = LAB_SEARCH + '?' + urlencode({'s': 1, 'omid': key})
+        rows, used_proxy = self._collect(urls.values(), proxy, on_page, cancelled)
+        return rows, proxied or used_proxy
 
     def detail(self, value, proxy=''):
         url = lab_page(value)
@@ -221,8 +290,10 @@ def catalog(source):
         if lab_id:
             lab_page(lab_id)
         audio = ''
-        if row.get('audio') and not remote:
+        if row.get('audio'):
             audio = _relative_file(source, str(row['audio']))
+            if Path(urlsplit(audio).path).suffix.lower() not in _AUDIO_SUFFIXES:
+                raise ValueError('目录条目指定了无法识别的音频格式。')
         entries.append(Entry(file, str(row.get('title') or Path(file).stem),
                              str(row.get('artist') or ''), str(row.get('author') or ''),
                              str(row.get('difficulty') or 'EXT'), lab_id, audio))
@@ -278,6 +349,16 @@ def local_audio(entry):
     return None
 
 
+def read_audio(entry):
+    """Read an associated audio file, including one advertised by a HTTPS catalog."""
+    if entry.audio and urlsplit(entry.audio).scheme == 'https':
+        return Path(urlsplit(entry.audio).path).name, _read(entry.audio, _AUDIO_LIMIT)
+    path = local_audio(entry)
+    if path:
+        return path.name, _read(str(path), _AUDIO_LIMIT)
+    return None
+
+
 def _mc_bytes(entry, events, audio_name=''):
     tempo = {}
     for tick, cmd, value in events:
@@ -320,11 +401,13 @@ def save_download(entry, cache, audio_path=''):
     if audio_path:
         entry = replace(entry, audio=audio_path)
     events, raw = fetch_chart(entry)
-    audio = local_audio(entry)
-    sound_name = 'audio' + audio.suffix.lower() if audio else ''
+    audio = read_audio(entry)
+    sound_name = 'audio' + Path(audio[0]).suffix.lower() if audio else ''
     converted = _mc_bytes(entry, events, sound_name)
     charts.parse_mc(converted)
-    key_data = raw + b'\0' + converted + b'\0' + str(audio or '').encode('utf-8')
+    key_data = raw + b'\0' + converted + b'\0' + entry.lab_id.encode('ascii')
+    if audio:
+        key_data += sha256(audio[1]).digest()
     target = Path(cache) / ('mobile-' + sha256(key_data).hexdigest()[:20])
     if (target / 'chart.mc').is_file():
         return str(target)
@@ -335,10 +418,36 @@ def save_download(entry, cache, audio_path=''):
         (staged / 'chart.eve').write_bytes(raw)
         (staged / 'chart.mc').write_bytes(converted)
         if audio:
-            shutil.copy2(audio, staged / sound_name)
+            (staged / sound_name).write_bytes(audio[1])
+        if entry.lab_id:
+            metadata = {'lab_id': entry.lab_id, 'title': entry.title, 'artist': entry.artist,
+                        'author': entry.author, 'difficulty': entry.difficulty, 'chart_title': entry.chart_title,
+                        'audio': sound_name}
+            (staged / 'lab.json').write_text(json.dumps(metadata, ensure_ascii=False), encoding='utf-8')
         try:
             staged.rename(target)
         except OSError:
             if not (target / 'chart.mc').is_file():
                 raise
     return str(target)
+
+
+def saved_lab_charts(cache):
+    rows = {}
+    for meta in sorted(Path(cache).glob('mobile-*/lab.json')):
+        try:
+            data = json.loads(meta.read_text(encoding='utf-8'))
+            lab_id = data['lab_id']
+            if not isinstance(lab_id, str) or re.fullmatch(r'[0-9]{8}', lab_id) is None:
+                continue
+            file = meta.with_name('chart.eve')
+            if not file.is_file():
+                continue
+            audio_name = str(data.get('audio') or '')
+            audio = meta.with_name(audio_name) if audio_name and Path(audio_name).name == audio_name else None
+            rows[lab_id] = Entry(str(file), str(data['title']), str(data['artist']), str(data['author']),
+                                 str(data['difficulty']), lab_id, str(audio) if audio and audio.is_file() else '',
+                                 str(data.get('chart_title') or ''))
+        except (OSError, KeyError, AttributeError, TypeError, ValueError):
+            continue
+    return rows

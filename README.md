@@ -111,30 +111,32 @@
 
 > **Lab. 联网提示**　使用 jubeat Lab. 前，请自行准备可访问 Konami 的 HTTP/HTTPS 代理，在更新器的「jubeat Lab. → 代理设置」中填写代理地址。
 
-打开 **jubeat Lab.** 页会直接显示内置的官方公开谱面条目，并自动连接 Konami 刷新榜单。可按曲名、谱面名、作者或 ID 筛选列表，双击在应用内读取官方详情。更广的检索可点「官网完整搜索」。
+打开 **jubeat Lab.** 页会连接 Konami 读取新着条目。「同步公开目录」会翻阅新着榜和各难度搜索实际开放的页面。列表支持按曲名、谱面名、作者和 ID 筛选，也可输入曲名后点「在 Lab. 按曲名搜索」，继续翻阅该曲的公开结果。
 
 代理留空时会先通过默认网络连接，连接失败后再尝试本机已运行的 `127.0.0.1:10808` 代理。
 
-切换到「自定义来源」后，可打开本地已解码的 `.eve` / `.txt`、所在目录，或作者提供的 HTTPS 文件地址。可先预览，再加入「已下载」。安装需要配上对应音频，可以选「配音频并加入」，也可以让同目录的同名音频自动配对。
+Konami 的公开详情提供曲名、作者、等级和 Lab. ID。实际音符文件需要另有来源。选中条目后可关联已有的 `.eve` / `.txt`；作者目录带 `lab_id` 时也会自动关联。关联后可在 Lab. 页直接预览或点「下载谱面」加入「已下载」。
 
-作者可发布 HTTPS 目录 JSON，文件路径相对于目录文件，并指向同站点的 EVE 文件。`lab_id`、`artist`、`author` 和 `difficulty` 为可选项。本地目录 JSON 也可以指定同目录的 `audio`。
+「自定义来源」也支持本地文件夹、作者提供的 HTTPS EVE 地址和版本化目录 JSON。目录中的 `file` 和 `audio` 可指向同目录或同站点的文件。`lab_id`、`artist`、`author`、`difficulty` 和 `audio` 都是可选字段。本地 `.eve` 与同目录的同名音频会自动配对。
 
 ```json
 {
   "version": 1,
   "charts": [
-    {"title": "示例曲目", "file": "demo.eve", "author": "作者", "difficulty": "EXT"}
+    {"title": "示例曲目", "file": "demo.eve", "audio": "demo.ogg", "author": "作者", "difficulty": "EXT"}
   ]
 }
 ```
 
-在筛选框输入八位 Lab. ID 或官方分享链接并按回车，可直接打开官方详情。更新器从自定义来源读取完整音符。[jubeat Lab. 官方搜索](https://p.eagate.573.jp/game/jubeat/lab/p/search.html)
+在筛选框输入八位 Lab. ID 或官方分享链接并按回车，可直接打开官方详情。[jubeat Lab. 官方搜索](https://p.eagate.573.jp/game/jubeat/lab/p/search.html)
 
 ### 谱面预览
 
 移动端、已下载和已安装页均可打开预览。「文件 → 预览谱面文件」支持 `.mc`、`.mcz`、`.eve`、已解码 `.txt` 和 `_msc.ifs`。
 
-支持播放、暂停、拖动进度、按五秒跳转、0.5–2 倍速和难度切换。时间线显示音符密度，四乘四面板会显示普通键和长按方向。1 倍速可搭配本地 WAV 或 MP3。[四乘四交互参考](https://github.com/Stepland/jujube)
+预览会自动读取 `.mcz` 或 ZIP 封装 `.mc` 的内嵌音乐、散装谱面关联的音频，以及 `_msc.ifs` 内的完整主音轨。音频随 1 倍速播放。缺少音源时仍可静音预览，也可手动更换本地音频。
+
+预览支持拖动进度、五秒跳转、0.5–2 倍速和难度切换。在「高级」菜单指定游戏目录后，可在预览窗口的 Marker 下拉框选择游戏本体的动画材质。[四乘四交互参考](https://github.com/Stepland/jujube)
 
 ### 官方曲包更新（重要）
 

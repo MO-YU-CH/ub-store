@@ -1,13 +1,17 @@
-"""Timed 4×4 chart preview, with optional local audio on Windows."""
+"""Timed 4×4 chart preview with bundled audio and local game Markers."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
+from hashlib import sha256
 from pathlib import Path
+import tempfile
 from time import monotonic
 import tkinter as tk
 from tkinter import filedialog, ttk
 
+import ub_audio as audio_tools
 import ub_chart as charts
+import ub_markers as markers
 import ub_mobile as mobile
 
 
@@ -47,21 +51,114 @@ def from_malody(chart):
 
 
 def load_file(path):
+    timelines, _, _ = _read_file(path)
+    return timelines
+
+
+def _read_file(path):
     path = Path(path)
     suffix = path.suffix.lower()
+    bundle = None
+    malody = ()
     if suffix == '.ifs':
         versions = {'bsc': 'BASIC', 'adv': 'ADVANCED', 'ext': 'EXTREME'}
-        files = charts.MiscIfs(path=str(path)).chart_members()
+        bundle = charts.MiscIfs(path=str(path))
         result = [from_eve(mobile.eve_events(m.data), versions.get(Path(m.name).stem, m.name))
-                  for m in files]
+                  for m in bundle.chart_members()]
     elif suffix in ('.eve', '.txt'):
         entry = mobile.Entry(str(path), path.stem)
         result = [from_eve(mobile.fetch_chart(entry)[0], 'EVE')]
     else:
-        result = [from_malody(c) for c in charts.parse_malody(str(path))]
+        malody = charts.parse_malody(str(path))
+        result = [from_malody(c) for c in malody]
     if not result:
         raise ValueError('文件中没有可预览的谱面。')
-    return result
+    return result, malody, bundle
+
+
+def _main_sound(bundle):
+    candidates = [(m, audio_tools.parse_bmp(m.data)) for m in bundle.audio_members()]
+    candidates = [(m, h) for m, h in candidates if h and h['num_samples'] > 0 and h['pad_tail'] >= 0]
+    if candidates:
+        sound, _ = max(candidates, key=lambda item: item[1]['num_samples'] / item[1]['sample_rate'])
+        return sound.name, sound.data
+    return None
+
+
+@dataclass
+class Playback:
+    timelines: list
+    sounds: list
+    storage: object
+
+    def close(self):
+        self.storage.cleanup()
+
+
+def _prepare(timelines, sources, workdir):
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    scratch = tempfile.TemporaryDirectory(prefix='audio-', dir=str(workdir))
+    sounds = []
+    decoded = {}
+    try:
+        for i, candidate in enumerate(sources):
+            if not candidate:
+                sounds.append((None, '没有随谱音频'))
+                continue
+            label, data = candidate
+            name = Path(label).name
+            key = sha256(data).digest()
+            if key not in decoded:
+                try:
+                    bmp = audio_tools.parse_bmp(data)
+                    channels, rate = audio_tools.DEFAULT_CHANNELS, audio_tools.DEFAULT_RATE
+                    if bmp:
+                        channels, rate = bmp['channels'], bmp['sample_rate']
+                        pcm = audio_tools.decode_oki4s(bmp['adpcm'], channels, bmp['num_samples'])
+                    else:
+                        pcm = audio_tools.decode_to_pcm(data, rate, channels)
+                    path = Path(scratch.name) / ('%d.wav' % i)
+                    audio_tools.write_wav(str(path), pcm, rate, channels)
+                    decoded[key] = path, audio_tools.pcm_frames(pcm, channels) / rate
+                except (OSError, ValueError, RuntimeError):
+                    decoded[key] = None, 0
+            path, duration = decoded[key]
+            sounds.append((path, name if path else '音频解码失败 · ' + name))
+            if duration > timelines[i].duration:
+                timelines[i] = replace(timelines[i], duration=duration)
+    except Exception:
+        scratch.cleanup()
+        raise
+    return Playback(timelines, sounds, scratch)
+
+
+def prepare_file(path, workdir, audio=None):
+    timelines, malody, bundle = _read_file(path)
+    external = Path(audio) if audio else None
+    if bundle is not None:
+        sources = [_main_sound(bundle)] * len(timelines)
+    elif malody:
+        # 下载目录的音频提示也可能是压缩包里的成员名，交给现有谱包解析器读取。
+        sources = [audio_tools.load_chart_audio(str(path), title=c.title, hint=c.audio_hint)
+                   for c in malody]
+        if external and external.is_file() and not any(sources):
+            sources = [(str(external), external.read_bytes())] * len(timelines)
+    else:
+        source = mobile.Entry(str(path), Path(path).stem)
+        song = external if external and external.is_file() else mobile.local_audio(source)
+        sources = [(str(song), song.read_bytes()) if song else None]
+    return _prepare(timelines, sources, workdir)
+
+
+def prepare_mobile(entry, workdir):
+    events, _ = mobile.fetch_chart(entry)
+    try:
+        song = mobile.read_audio(entry)
+    except (OSError, ValueError):
+        # An unavailable companion file must not prevent a chart-only preview.
+        song = None
+    return _prepare([from_eve(events, entry.difficulty)], [song], workdir)
 
 
 class _Audio:
@@ -98,15 +195,23 @@ class _Audio:
 class Player:
     LEAD = .65
 
-    def __init__(self, root, title, timelines, colors, audio_path=None):
+    def __init__(self, root, title, playback, colors, game=None, runner=None):
         self.window = tk.Toplevel(root)
         self.window.title('谱面预览 · ' + title)
         self.window.geometry('578x650')
         self.window.minsize(430, 500)
         self.window.transient(root)
         self.c = colors
-        self.timelines = timelines
-        self.timeline = timelines[0]
+        self.playback = playback
+        self.timelines = playback.timelines
+        self.timeline = self.timelines[0]
+        self.chart_index = 0
+        self.runner = runner
+        self.marker_options = markers.discover(game)
+        self.marker_frames = ()
+        self.marker_photos = ()
+        self.marker_size = 0
+        self.marker_request = 0
         self.audio = _Audio()
         self.position = 0.
         self.started = None
@@ -120,10 +225,22 @@ class Player:
         head.pack(fill='x', pady=(0, 12))
         ttk.Label(head, text=title, style='Head.TLabel').pack(side='left')
         difficulty = ttk.Combobox(head, state='readonly', width=14,
-                                   values=[t.difficulty for t in timelines])
+                                   values=[t.difficulty for t in self.timelines])
         difficulty.current(0)
         difficulty.pack(side='right')
         difficulty.bind('<<ComboboxSelected>>', lambda _: self._change_chart(difficulty.current()))
+        marker_bar = ttk.Frame(page)
+        marker_bar.pack(fill='x', pady=(0, 8))
+        ttk.Label(marker_bar, text='Marker').pack(side='left')
+        marker = ttk.Combobox(marker_bar, state='readonly', width=26,
+                              values=['默认圆形'] + [m.label for m in self.marker_options])
+        marker.current(0)
+        marker.pack(side='left', padx=8)
+        marker.bind('<<ComboboxSelected>>', lambda _: self._change_marker(marker.current(), marker))
+        self.marker_status = ttk.Label(marker_bar, style='Dim.TLabel')
+        self.marker_status.pack(side='right')
+        if not self.marker_options:
+            self.marker_status.configure(text='可在【高级】菜单指定游戏目录')
         self.canvas = tk.Canvas(page, bg=colors['bg'], highlightthickness=0)
         self.canvas.pack(fill='both', expand=True)
         self.canvas.bind('<Configure>', lambda _: self._draw())
@@ -147,11 +264,10 @@ class Player:
         self.counter.pack(side='right')
         sound = ttk.Frame(page)
         sound.pack(fill='x', pady=(10, 0))
-        ttk.Button(sound, text='选择音频', command=self._select_audio).pack(side='left')
+        ttk.Button(sound, text='更换音频…', command=self._select_audio).pack(side='left')
         self.audio_state = ttk.Label(sound, text='静音预览', style='Dim.TLabel')
         self.audio_state.pack(side='left', padx=8)
-        if audio_path and Path(audio_path).suffix.lower() in ('.wav', '.mp3'):
-            self._open_audio(audio_path)
+        self._load_audio()
         self.window.bind('<space>', self._keyboard_play)
         self.window.bind('<Left>', lambda _: self._jump(self.position - 5))
         self.window.bind('<Right>', lambda _: self._jump(self.position + 5))
@@ -167,9 +283,47 @@ class Player:
 
     def _change_chart(self, index):
         self._pause()
+        self.chart_index = index
         self.timeline = self.timelines[index]
         self.slider.configure(to=self.timeline.duration)
+        self._load_audio()
         self._jump(0.)
+
+    def _change_marker(self, index, control):
+        self.marker_request += 1
+        request = self.marker_request
+
+        def done(frames):
+            if request == self.marker_request and self.window.winfo_exists():
+                self.marker_frames = frames
+                self.marker_photos = ()
+                self.marker_status.configure(text='')
+                self._draw()
+
+        def fail(_):
+            if request == self.marker_request and self.window.winfo_exists():
+                control.current(0)
+                done(())
+                self.marker_status.configure(text='无法读取游戏 Marker')
+
+        if index == 0:
+            done(())
+        elif self.runner:
+            self.marker_status.configure(text='正在读取…')
+            self.runner.run(lambda: markers.frames(self.marker_options[index - 1]), done, fail)
+        else:
+            try:
+                done(markers.frames(self.marker_options[index - 1]))
+            except (OSError, ValueError):
+                fail(None)
+
+    def _load_audio(self):
+        path, name = self.playback.sounds[self.chart_index]
+        self.audio.close()
+        if path:
+            self._open_audio(path, name)
+        else:
+            self.audio_state.configure(text=name + ' · 静音预览')
 
     def _change_speed(self, rate):
         playing = self.started is not None
@@ -184,11 +338,11 @@ class Player:
         if path:
             self._open_audio(path)
 
-    def _open_audio(self, path):
+    def _open_audio(self, path, name=None):
         self._pause()
         try:
             self.audio.open(path)
-            self.audio_state.configure(text=Path(path).name + ' · 1× 可听')
+            self.audio_state.configure(text=(name or Path(path).name) + ' · 1× 可听')
         except (AttributeError, OSError, ValueError) as exc:
             self.audio_state.configure(text=str(exc))
 
@@ -270,6 +424,12 @@ class Player:
         size = max(4, min(width, height) - 12)
         unit = size / 4
         left, top = (width - size) / 2, (height - size) / 2
+        marker_size = max(1, int(unit) - 8)
+        if self.marker_frames and (marker_size != self.marker_size or not self.marker_photos):
+            from PIL import ImageTk
+            self.marker_photos = tuple(ImageTk.PhotoImage(frame.resize((marker_size, marker_size)), master=c)
+                                       for frame in self.marker_frames)
+            self.marker_size = marker_size
 
         def center(panel):
             return left + (panel % 4 + .5) * unit, top + (panel // 4 + .5) * unit
@@ -293,9 +453,13 @@ class Player:
                 if note.tail != note.panel:
                     c.create_line(tx, ty, x, y, arrow='last', fill=fill, width=5)
             ratio = 1 - max(0., note.start - self.position) / self.LEAD
-            r = unit * (.18 + .23 * ratio)
-            c.create_oval(x - r, y - r, x + r, y + r, outline=fill, width=3,
-                          fill=fill if passed else '')
+            if self.marker_frames and self.marker_photos:
+                frame = min(len(self.marker_photos) - 1, int(ratio * len(self.marker_photos)))
+                c.create_image(x, y, image=self.marker_photos[frame])
+            else:
+                r = unit * (.18 + .23 * ratio)
+                c.create_oval(x - r, y - r, x + r, y + r, outline=fill, width=3,
+                              fill=fill if passed else '')
         self._draw_density()
         self.counter.configure(text='%d 键 · %.1f / %.1f 秒' % (
             len(self.timeline.notes), self.position, self.timeline.duration))
@@ -310,3 +474,4 @@ class Player:
                 self.window.after_cancel(self._timer)
                 self._timer = None
             self.audio.close()
+            self.playback.close()

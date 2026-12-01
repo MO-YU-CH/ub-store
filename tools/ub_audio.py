@@ -669,8 +669,14 @@ def load_chart_audio(chart_path: str, title: str = None, hint: str = None,
     except Exception:
         pass
 
-    # 3) 目录
-    p = find_audio_near(chart_path, title)
+    # 3) 先尝试同目录中的谱面显式音源，再按曲名查找。
+    p = None
+    if hint and is_audio_ext(hint):
+        base = os.path.realpath(os.path.dirname(os.path.abspath(chart_path)))
+        named = os.path.realpath(os.path.join(base, hint.replace('\\', os.sep)))
+        if named.startswith(base.rstrip(os.sep) + os.sep) and os.path.isfile(named):
+            p = named
+    p = p or find_audio_near(chart_path, title)
     if p:
         if meta_only:
             return (p, None)
