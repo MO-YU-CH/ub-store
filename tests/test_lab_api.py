@@ -11,6 +11,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 
 import ub_lab
+import ub_mobile
+from ub_mobile_gui import MobilePage
 
 
 def reply(command, result, code=200, message=''):
@@ -148,6 +150,36 @@ class DownloadTest(unittest.TestCase):
             item = ub_lab.entry(chart, directory, '曲名', '作者', 'ADV')
         self.assertEqual('12600490', item.lab_id)
         self.assertEqual(('曲名', '作者', 'ADV'), (item.title, item.author, item.difficulty))
+
+    def test_store_download_uses_playable_lab_chart(self):
+        seq_id = self.chart['fumen_id']
+        eve = '0,TEMPO,266667\r\n100,LONG,248\r\n'
+        chart = ub_lab.Chart(seq_id, eve=eve, rewritten=1)
+        entry = ub_mobile.Entry('', '曲名', '艺人', '作者', '10', seq_id,
+                                chart_title='谱面名')
+        page = MobilePage.__new__(MobilePage)
+        page._selected = mock.Mock(return_value=entry)
+        page.account = mock.Mock()
+        page.account.chart.return_value = chart
+        page.runner = mock.Mock()
+        page.runner.run.side_effect = lambda work, done, error: done(work())
+        page.status = mock.Mock()
+        page.open_downloads = mock.Mock()
+        page.official_mode = False
+
+        with tempfile.TemporaryDirectory(dir=str(Path(__file__).parent)) as directory:
+            page.cache = lambda: directory
+            page._save()
+
+            raw = Path(directory) / 'lab-src' / ('lab-' + seq_id + '.eve')
+            self.assertEqual(eve.encode('utf-8'), raw.read_bytes())
+            saved = page.downloaded[seq_id]
+            self.assertEqual((entry.artist, entry.chart_title), (saved.artist, saved.chart_title))
+            events, _ = ub_mobile.fetch_chart(saved)
+            self.assertIn((100, ub_lab.charts.CMD_PLAY, 8), events)
+
+        page.account.chart.assert_called_once_with(seq_id)
+        page.open_downloads.assert_called_once_with()
 
 
 class AccountFileTest(unittest.TestCase):

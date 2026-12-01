@@ -377,7 +377,8 @@ class MobilePage:
             target = entry
             if not entry.source:
                 chart = account.chart(entry.lab_id)
-                target = replace(entry, source=str(lab.store(chart, Path(cache) / 'lab-src')))
+                playable = lab.entry(chart, Path(cache) / 'lab-src')
+                target = replace(entry, source=playable.source)
             mobile.save_download(target, cache, audio)
             return mobile.saved_lab_charts(cache)
 
