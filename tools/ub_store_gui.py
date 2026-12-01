@@ -446,6 +446,8 @@ class StoreGUI:
         self.root = root
         self.cfg = S.load_config()
         self.client = S.Client(self.cfg)
+        # 曲绘有自己的请求队列，避免首屏的曲绘下载阻塞谱库查询和翻页。
+        self.cover_client = S.Client(self.cfg)
         self.async_ = Async(root)
 
         # 谱库浏览状态
@@ -1468,7 +1470,7 @@ class StoreGUI:
 
             def work():
                 dest = os.path.join(S.cache_dir(self.cfg), "covers", "%s.img" % key)
-                self.client.fetch_cover(url, dest)
+                self.cover_client.fetch_cover(url, dest)
                 return dest
 
             def done(path):
@@ -2532,6 +2534,7 @@ class StoreGUI:
         # Client 持有同一个 cfg 引用 → 立即生效；再显式指一次以防被替换过
         try:
             self.client.cfg = self.cfg
+            self.cover_client.cfg = self.cfg
         except Exception:                                # noqa: BLE001
             pass
         self.set_status("已保存网络代理设置" if val else "已恢复默认网络设置")

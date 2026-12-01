@@ -97,13 +97,14 @@ class FakeClient:
 class FakeSession:
     """`BrowseSession` 的替身（增量浏览）。
 
-    真实实现每次只拉一小批（商店 1 页 + 公开 4×1 页）。测试里把给定 rows
+    真实实现每次只拉一小批。测试里把给定 rows
     一次性当作**第一批**返回，第二批为空（= 到底）。
     """
 
     def __init__(self, rows=None, **kw):
         self.rows = list(rows or [])
         self.parts = {"store": len(self.rows), "anon": 0}
+        self.public_catalog_unavailable = False
         self.scanned = len(self.rows)
         self.batches = 0
 
@@ -186,6 +187,7 @@ class GUIBase(unittest.TestCase):
         self.app = G.StoreGUI(self.root)
         self.fake = FakeClient(rows)
         self.app.client = self.fake
+        self.app.cover_client = FakeClient()
         return self.app
 
 
@@ -743,6 +745,7 @@ class TestPagingNoDuplicates(GUIBase):
 
         class SlowSess:
             parts = {"store": 0, "anon": 0}
+            public_catalog_unavailable = False
 
             def next_batch(self, pages=None):
                 calls["n"] += 1
@@ -764,6 +767,7 @@ class TestPagingNoDuplicates(GUIBase):
 
         class Sess:
             parts = {"store": 0, "anon": 0}
+            public_catalog_unavailable = False
 
             def __init__(self):
                 self.k = 0
@@ -809,6 +813,7 @@ class TestPagingNoDuplicates(GUIBase):
 
         class Noop:
             parts = {"store": 0, "anon": 0}
+            public_catalog_unavailable = False
 
             def next_batch(self, pages=None):
                 time.sleep(0.15)
