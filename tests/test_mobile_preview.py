@@ -83,6 +83,28 @@ class MobilePreviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             mobile.lab_page('https://example.test/fumen_detail.html?sid=44325384')
 
+    def test_builtin_lab_metadata_is_browsable_without_a_custom_source(self):
+        entries = mobile.bundled_lab_entries()
+        known = {entry.lab_id: entry for entry in entries}
+        self.assertEqual(len(known), len(entries))
+        self.assertEqual(known['15462633'].title, 'Snow Goose')
+        self.assertTrue(all(mobile.lab_page(e.lab_id).startswith(mobile.LAB_DETAIL) for e in entries))
+        self.assertTrue(all(not e.source for e in entries))
+
+    def test_ranking_reads_only_official_detail_links(self):
+        page = '''<a href="https://example.test/game/jubeat/lab/p/fumen_detail.html?sid=52001234">Other</a>
+        <a href="./fumen_detail.html?sid=52001235"><b>EDIT 名</b>
+        <p>Chart Song / Composer</p><p>作成者名：Editor</p></a>
+        <a href="fumen_detail.html?sid=52001235"><img alt=""></a>
+        <a href="fumen_detail.html?sid=15462633"><img alt=""></a>'''.encode()
+        with patch.object(mobile, '_read', return_value=page) as fetch:
+            entries = mobile.official_catalog()
+        fetch.assert_called_once_with(mobile.LAB_RANKING, mobile._CATALOG_LIMIT, timeout=6)
+        self.assertEqual([e.lab_id for e in entries], ['52001235', '15462633'])
+        self.assertEqual((entries[0].title, entries[0].chart_title, entries[0].author),
+                         ('Chart Song', 'EDIT 名', 'Editor'))
+        self.assertEqual(entries[1].title, 'Snow Goose')
+
 
 if __name__ == '__main__':
     unittest.main()

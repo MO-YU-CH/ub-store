@@ -4,6 +4,7 @@ from bisect import bisect_right
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from hashlib import sha256
+from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
@@ -17,6 +18,7 @@ import ub_chart as charts
 
 LAB_SEARCH = 'https://p.eagate.573.jp/game/jubeat/lab/p/search.html'
 LAB_DETAIL = 'https://p.eagate.573.jp/game/jubeat/lab/p/fumen_detail.html'
+LAB_RANKING = 'https://p.eagate.573.jp/game/jubeat/lab/p/ranking.html'
 _EVENT = re.compile(rb'\s*[0-9]+\s*,\s*(?:END|MEASURE|HAKU|PLAY|LONG|TEMPO)\s*,\s*-?[0-9]+\s*')
 _CHART_LIMIT = 1 << 20
 _CATALOG_LIMIT = 4 << 20
@@ -32,6 +34,25 @@ class Entry:
     difficulty: str = 'EXT'
     lab_id: str = ''
     audio: str = ''
+    chart_title: str = ''
+
+
+def bundled_lab_entries():
+    """A small directory of public detail pages available before the first refresh."""
+    rows = (
+        ('32314060', '気まぐれロマンティック', '', '土井千瑳', '新しい譜面'),
+        ('15462633', 'Snow Goose', 'Mutsuhiko Izumi', '土井千瑳', '新しい譜面'),
+        ('10918407', 'STELLAR WIND', 'L.E.D.', 'NA2ME543', 'たいむらぷす'),
+        ('10513867', 'StaRgAZER', 'BEMANI Sound Team "TAG"', 'えら', '終わり　その2'),
+        ('63757861', 'とってもとっても、ありがとう。', '日向美ビタースイーツ♪', 'えら', '終わり　その1'),
+        ('41187357', 'ビューティフル レシート', 'Lucky Vacuum', '土井千瑳', '新しい譜面'),
+        ('44325384', "I'm so Happy", 'Ryu☆', 'a', '低速'),
+        ('93287825', "Everybody's Rich", 'REMO-CON', 'JUN', '新しい譜面'),
+        ('12355277', 'Pacify', 'BEMANI Sound Team "SYUNN"', 'がるしあ', '新しい譜面'),
+        ('41919607', '夏祭り', '', 'M.A.Y*', '新しい譜面'),
+    )
+    return [Entry('', title, artist, author, '', lab_id, chart_title=label)
+            for lab_id, title, artist, author, label in rows]
 
 
 def lab_page(value):
@@ -49,13 +70,13 @@ def lab_page(value):
     return LAB_DETAIL + '?sid=' + value
 
 
-def _read(source, limit):
+def _read(source, limit, timeout=15):
     url = urlsplit(source)
     if url.scheme.lower() in ('http', 'https'):
         if url.scheme != 'https' or not url.hostname or url.username or url.password:
             raise ValueError('远程谱面和目录需要使用 HTTPS 文件地址。')
         request = Request(source, headers={'User-Agent': 'ub-store mobile chart import'})
-        with urlopen(request, timeout=15) as response:
+        with urlopen(request, timeout=timeout) as response:
             if urlsplit(response.geturl()).scheme != 'https':
                 raise ValueError('下载地址跳转到了非 HTTPS 页面。')
             data = response.read(limit + 1)
@@ -65,6 +86,65 @@ def _read(source, limit):
     if len(data) > limit:
         raise ValueError('谱面或目录文件超过支持的大小。')
     return data
+
+
+class _LabLinks(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = {}
+        self.chart_id = None
+        self.text = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag != 'a':
+            return
+        url = urljoin(LAB_RANKING, dict(attrs).get('href') or '')
+        self.chart_id = None
+        if urlsplit(url).path == urlsplit(LAB_DETAIL).path:
+            try:
+                self.chart_id = lab_page(url).rsplit('=', 1)[1]
+                self.text = []
+            except ValueError:
+                pass
+
+    def handle_data(self, data):
+        text = ' '.join(data.split())
+        if self.chart_id and text:
+            self.text.append(text)
+
+    def handle_endtag(self, tag):
+        if tag == 'a' and self.chart_id:
+            if len(self.text) >= len(self.links.get(self.chart_id, ())):
+                self.links[self.chart_id] = tuple(self.text)
+            self.chart_id = None
+
+
+def official_catalog():
+    """Read public chart links and visible metadata from the official ranking page."""
+    data = _read(LAB_RANKING, _CATALOG_LIMIT, timeout=6)
+    try:
+        html = data.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        html = data.decode('cp932', errors='replace')
+    parser = _LabLinks()
+    parser.feed(html)
+    parser.close()
+    if not parser.links:
+        raise ValueError('官方榜单没有返回可识别的谱面链接。')
+    snapshot = {entry.lab_id: entry for entry in bundled_lab_entries()}
+    rows = []
+    for lab_id, words in parser.links.items():
+        song = next((word for word in words if ' / ' in word), '')
+        if not song and lab_id in snapshot:
+            rows.append(snapshot[lab_id])
+            continue
+        title, _, artist = song.partition(' / ')
+        author = next((word.split('：', 1)[1].strip() for word in words
+                       if word.startswith('作成者名：')), '')
+        label = words[0] if words and words[0] != song else ''
+        rows.append(Entry('', title or label or ('Lab. ' + lab_id), artist.strip(),
+                          author, '', lab_id, chart_title=label if title else ''))
+    return rows
 
 
 def _relative_file(base, name):

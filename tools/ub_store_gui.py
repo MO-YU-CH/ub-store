@@ -769,6 +769,8 @@ class StoreGUI:
             self.reload_downloaded()
         elif cur == self.notebook.index(self.tab_installed):
             self.reload_installed()
+        elif cur == self.notebook.index(self.tab_mobile):
+            self.mobile_page.activate()
 
     # ===================== 谱库浏览（卡片网格） =====================
     def _build_browse(self, root):

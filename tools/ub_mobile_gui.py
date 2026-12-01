@@ -15,10 +15,26 @@ class MobilePage:
         self.entries = []
         self.visible = []
         self.request = 0
+        self.official_entries = mobile.bundled_lab_entries()
+        self.custom_entries = []
+        self.source_label = '内置公开目录'
+        self.official_mode = True
+        self.activated = False
 
         page = ttk.Frame(parent, padding=14)
         page.pack(fill='both', expand=True)
-        source_bar = ttk.Frame(page)
+        modes = ttk.Frame(page)
+        modes.pack(fill='x', pady=(0, 10))
+        self.official_pick = ttk.Button(modes, text='官方谱库', command=self._show_official)
+        self.official_pick.pack(side='left')
+        self.custom_pick = ttk.Button(modes, text='自定义来源', command=self._show_custom)
+        self.custom_pick.pack(side='left', padx=6)
+        ttk.Button(modes, text='官网完整搜索', command=lambda: self._official('')).pack(side='right')
+        self.refresh = ttk.Button(modes, text='刷新官方榜单', command=self.refresh_official)
+        self.refresh.pack(side='right', padx=6)
+
+        self.custom = ttk.Frame(page)
+        source_bar = ttk.Frame(self.custom)
         source_bar.pack(fill='x', pady=(0, 8))
         ttk.Label(source_bar, text='谱面来源').pack(side='left', padx=(0, 8))
         self.source = tk.StringVar()
@@ -28,45 +44,99 @@ class MobilePage:
         ttk.Button(source_bar, text='选文件', command=self._choose_file).pack(side='left', padx=(8, 4))
         ttk.Button(source_bar, text='选目录', command=self._choose_folder).pack(side='left', padx=4)
         ttk.Button(source_bar, text='加载', style='Accent.TButton', command=self.load).pack(side='left', padx=(4, 0))
-        ttk.Label(page, text='已解码 .eve / .txt、本地目录，或可直接下载的 HTTPS 谱面和目录 JSON',
+        ttk.Label(self.custom, text='已解码 .eve / .txt、本地目录，或可直接下载的 HTTPS 谱面和目录 JSON',
                   style='Dim.TLabel').pack(anchor='w', pady=(0, 14))
 
-        commands = ttk.Frame(page)
-        commands.pack(fill='x', pady=(0, 8))
-        ttk.Label(commands, text='筛选').pack(side='left', padx=(0, 8))
+        self.commands = ttk.Frame(page)
+        self.commands.pack(fill='x', pady=(0, 8))
+        ttk.Label(self.commands, text='筛选当前列表').pack(side='left', padx=(0, 8))
         self.query = tk.StringVar()
         self.query.trace_add('write', lambda *_: self._render())
-        ttk.Entry(commands, textvariable=self.query, width=26).pack(side='left')
-        ttk.Button(commands, text='Lab. 官方搜索', command=lambda: self._official('')).pack(side='right')
-        ttk.Button(commands, text='打开分享页', command=lambda: self._official(self.lab.get())).pack(side='right', padx=4)
-        self.lab = tk.StringVar()
-        ttk.Entry(commands, textvariable=self.lab, width=15).pack(side='right')
-        ttk.Label(commands, text='谱面 ID / 分享链接').pack(side='right', padx=(8, 6))
+        query = ttk.Entry(self.commands, textvariable=self.query, width=26)
+        query.pack(side='left')
+        query.bind('<Return>', self._open_query)
 
         body = ttk.Frame(page)
         body.pack(fill='both', expand=True)
-        columns = ('title', 'artist', 'author', 'difficulty', 'lab_id')
+        columns = ('title', 'chart_title', 'artist', 'author', 'difficulty', 'lab_id')
         self.table = ttk.Treeview(body, columns=columns, show='headings', selectmode='browse')
-        for key, label, width in zip(columns, ('曲名', '艺人', '作者', '难度', 'Lab. ID'), (290, 160, 145, 90, 100)):
+        labels = ('曲名', '谱面名', '艺人', '作者', '难度', 'Lab. ID')
+        for key, label, width in zip(columns, labels, (228, 145, 145, 108, 70, 90)):
             self.table.heading(key, text=label, anchor='w')
             self.table.column(key, width=width, stretch=key in ('title', 'artist'))
         scroll = ttk.Scrollbar(body, orient='vertical', command=self.table.yview)
         self.table.configure(yscrollcommand=scroll.set)
         self.table.pack(side='left', fill='both', expand=True)
         scroll.pack(side='right', fill='y')
-        self.table.bind('<Double-1>', lambda _: self._preview())
+        self.table.bind('<Double-1>', lambda _: self._open_selected())
         self.table.bind('<<TreeviewSelect>>', self._sync)
 
-        footer = ttk.Frame(page)
-        footer.pack(fill='x', pady=(10, 0))
-        self.count = ttk.Label(footer, text='请选择来源', style='Dim.TLabel')
+        self.footer = ttk.Frame(page)
+        self.footer.pack(fill='x', pady=(10, 0))
+        self.count = ttk.Label(self.footer, style='Dim.TLabel')
         self.count.pack(side='left')
-        self.preview = ttk.Button(footer, text='预览谱面', command=self._preview, state='disabled')
+        self.details = ttk.Button(self.footer, text='打开官方详情', command=self._open_details, state='disabled')
+        self.details.pack(side='right', padx=(8, 0))
+        self.file_actions = ttk.Frame(self.footer)
+        self.preview = ttk.Button(self.file_actions, text='预览谱面', command=self._preview, state='disabled')
         self.preview.pack(side='right')
-        self.save = ttk.Button(footer, text='加入已下载', style='Accent.TButton', command=self._save, state='disabled')
+        self.save = ttk.Button(self.file_actions, text='加入已下载', style='Accent.TButton', command=self._save, state='disabled')
         self.save.pack(side='right', padx=8)
-        self.attach = ttk.Button(footer, text='配音频并加入', command=self._add_audio, state='disabled')
+        self.attach = ttk.Button(self.file_actions, text='配音频并加入', command=self._add_audio, state='disabled')
         self.attach.pack(side='right')
+        self._show_official()
+
+    def activate(self):
+        if not self.activated:
+            self.activated = True
+            if self.official_mode:
+                self.refresh_official()
+
+    def _show_official(self):
+        if not self.official_mode:
+            self.request += 1
+        self.official_mode = True
+        self.custom.pack_forget()
+        self.file_actions.pack_forget()
+        self.refresh.configure(state='normal')
+        self.official_pick.configure(style='Accent.TButton')
+        self.custom_pick.configure(style='TButton')
+        self.entries = self.official_entries
+        self._render()
+
+    def _show_custom(self):
+        if self.official_mode:
+            self.request += 1
+        self.official_mode = False
+        self.custom.pack(fill='x', before=self.commands)
+        self.file_actions.pack(side='right')
+        self.refresh.configure(state='disabled')
+        self.official_pick.configure(style='TButton')
+        self.custom_pick.configure(style='Accent.TButton')
+        self.entries = self.custom_entries
+        self._render()
+
+    def refresh_official(self):
+        self.request += 1
+        key = self.request
+        self.refresh.configure(state='disabled')
+        self.status('正在读取 Lab. 官方榜单…')
+
+        def done(entries):
+            if key == self.request:
+                self.official_entries = entries
+                self.source_label = '官方在线榜单'
+                self.refresh.configure(state='normal')
+                self.entries = entries
+                self._render()
+                self.status('已刷新 Lab. 官方榜单')
+
+        def fail(_):
+            if key == self.request:
+                self.refresh.configure(state='normal')
+                self.status('官方榜单暂不可用，当前显示已有目录')
+
+        self.runner.run(mobile.official_catalog, done, fail)
 
     def _choose_file(self):
         path = filedialog.askopenfilename(parent=self.root, title='选择已解码的移动端谱面或目录 JSON',
@@ -88,6 +158,8 @@ class MobilePage:
             self._error(exc)
 
     def load(self):
+        if self.official_mode:
+            self._show_custom()
         source = self.source.get()
         self.request += 1
         key = self.request
@@ -95,6 +167,7 @@ class MobilePage:
 
         def done(entries):
             if key == self.request:
+                self.custom_entries = entries
                 self.entries = entries
                 self._render()
                 self.status('已加载 %d 份移动端谱面' % len(entries))
@@ -105,11 +178,13 @@ class MobilePage:
     def _render(self):
         text = self.query.get().strip().casefold()
         self.visible = [e for e in self.entries if not text or text in ' '.join(
-            (e.title, e.artist, e.author, e.difficulty, e.lab_id)).casefold()]
+            (e.title, e.chart_title, e.artist, e.author, e.difficulty, e.lab_id)).casefold()]
         self.table.delete(*self.table.get_children())
         for i, e in enumerate(self.visible):
-            self.table.insert('', 'end', iid=str(i), values=(e.title, e.artist, e.author, e.difficulty, e.lab_id))
-        self.count.configure(text='%d / %d 份谱面' % (len(self.visible), len(self.entries)))
+            self.table.insert('', 'end', iid=str(i), values=(e.title, e.chart_title, e.artist, e.author,
+                                                               e.difficulty, e.lab_id))
+        label = self.source_label if self.official_mode else '自定义来源'
+        self.count.configure(text='%s · %d / %d' % (label, len(self.visible), len(self.entries)))
         self._sync()
 
     def _selected(self):
@@ -119,13 +194,28 @@ class MobilePage:
     def _sync(self, _=None):
         entry = self._selected()
         for button in (self.preview, self.save, self.attach):
-            button.configure(state='normal' if entry else 'disabled')
+            button.configure(state='normal' if entry and entry.source else 'disabled')
+        self.details.configure(state='normal' if entry and entry.lab_id else 'disabled')
+
+    def _open_details(self):
+        entry = self._selected()
         if entry and entry.lab_id:
-            self.lab.set(entry.lab_id)
+            self._official(entry.lab_id)
+
+    def _open_query(self, _=None):
+        text = self.query.get().strip()
+        if (len(text) == 8 and text.isascii() and text.isdigit()) or '://' in text:
+            self._official(text)
+
+    def _open_selected(self):
+        if self.official_mode:
+            self._open_details()
+        else:
+            self._preview()
 
     def _preview(self):
         entry = self._selected()
-        if entry is None:
+        if entry is None or not entry.source:
             return
         self.status('正在读取移动端谱面…')
 
@@ -148,7 +238,7 @@ class MobilePage:
 
     def _save(self, audio=''):
         entry = self._selected()
-        if entry is None:
+        if entry is None or not entry.source:
             return
         self.status('正在加入已下载…')
 
