@@ -20,7 +20,8 @@ tmp/
 temp/
 out/
 shots/
-tests/
+tests/*
+!tests/test_atlas_capacity.py
 _probe/
 _MEI*/
 

@@ -2035,12 +2035,13 @@ class StoreGUI:
                    "  普通文件：%d\n"
                    "  谱面：%d\n"
                    "  贴图：%d\n"
+                   "\n安装前会核对分组图集容量，必要时自动扩容。\n"
                    % (os.path.basename(pack_path), scan.get("entries", 0),
                       scan.get("normal_files", 0), scan.get("charts", 0),
                       scan.get("textures", 0)))
             if dlls:
                 msg += ("\n⚠ 含官方新版 DLL %d 个：\n%s\n"
-                        "  应用后 DLL 补丁会失效（偏移变了），稍后会问你是否自动重新打补丁。\n"
+                        "  若包含新版游戏本体，应用后可重新打补丁。\n"
                         % (len(dlls),
                            "\n".join("    · %s" % d["rel"] for d in dlls[:4])))
             if n_mark:
@@ -2073,8 +2074,12 @@ class StoreGUI:
                 n_skip = len(plan.get("skip_marker") or [])
                 self.set_status("更新包应用完成（写入 %d 项）" % n_apply)
                 extra = ""
+                capacity = plan.get("atlas_capacity") or {}
+                if capacity.get("expanded"):
+                    extra += "\n\n纹理表自动扩容：%d → %d" % (
+                        capacity["before"], capacity["after"])
                 if dlls:
-                    extra = "\n\n⚠ 包含新版 DLL：%s" % "、".join(
+                    extra += "\n\n⚠ 包含新版 DLL：%s" % "、".join(
                         d["rel"] for d in dlls[:3])
                 messagebox.showinfo(
                     "更新包已应用",
@@ -2095,7 +2100,10 @@ class StoreGUI:
 
     def _ask_new_dll(self, game, dlls):
         """官方新版 DLL 的后续处理：装成 jb_org.dll 并**自动重新打补丁**。"""
-        rel = dlls[0]["rel"]
+        rel = next((d["rel"] for d in dlls
+                    if d["rel"].replace("\\", "/").lower() == "modules/jubeat.dll"), None)
+        if rel is None:
+            return
         src = os.path.join(game, rel.replace("/", os.sep))
         if not os.path.exists(src):
             messagebox.showwarning(
@@ -2110,10 +2118,10 @@ class StoreGUI:
                 "**DLL 补丁（跳过教程 / 计时器冻结等）会失效**（官方重编译后偏移全变）。\n\n"
                 "现在自动处理吗？\n"
                 "  1) 备份现有 jb_org.dll\n"
-                "  2) 用新版覆盖\n"
+                "  2) 核对新版的图集容量，再用新版覆盖\n"
                 "  3) 用特征码重新定位 4 个补丁站点并打补丁\n\n"
-                "（只在这些站点**全部唯一命中**时才会写出补丁；\n"
-                "  失败则保留官方原版并告诉你，不会乱打）\n\n"
+                "（仅在补丁站点全部唯一命中时才打补丁；\n"
+                "  若新版无法满足当前的图集容量，则保留当前游戏本体。）\n\n"
                 "⚠️ 不会碰 contents\\jubeat.dll（omnimix 挂载模块）。" % (rel, src)):
             self.set_status("已跳过新版 DLL 的补丁处理")
             return

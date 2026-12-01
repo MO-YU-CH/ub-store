@@ -17,13 +17,20 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import shutil
 import struct
 import sys
+import tempfile
+import threading
 import time
+from functools import wraps
+from pathlib import Path
+
+import ub_atlas_capacity as AC
 
 # ---------------------------------------------------------------- 删除标记规则
 MSC_MAX_STUB = 1024      # *_msc.ifs 小于此值视为空桩（实测 144B）
@@ -153,14 +160,15 @@ def extract_pack(pack_path: str, workdir: str):
         return sub if os.path.isdir(sub) else pack_path
     stem = os.path.splitext(os.path.basename(pack_path))[0]
     target = os.path.join(workdir, stem)
-    marker = os.path.join(target, '.extract_ok')
-    if not os.path.exists(marker):
+    marker = Path(target) / '.extract_ok'
+    stat = os.stat(pack_path)
+    identity = json.dumps([os.path.realpath(pack_path), stat.st_size, stat.st_mtime_ns])
+    if not marker.is_file() or marker.read_text(encoding='utf-8') != identity:
         if os.path.isdir(target):
             shutil.rmtree(target, ignore_errors=True)
         os.makedirs(target, exist_ok=True)
         _extract_into(pack_path, target)
-        with open(marker, 'w') as f:
-            f.write('ok')
+        marker.write_text(identity, encoding='utf-8')
     subs = [d for d in os.listdir(target) if os.path.isdir(os.path.join(target, d))]
     if len(subs) == 1:
         return os.path.join(target, subs[0])
@@ -216,21 +224,209 @@ def do_scan(pack_path, as_json=False):
     return r
 
 
+def _free_bytes(path):
+    """path 所在卷的剩余空间（探测失败返回 0）。"""
+    probe = os.path.abspath(path)
+    while probe and not os.path.isdir(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    try:
+        return shutil.disk_usage(probe).free
+    except Exception:                                          # noqa: BLE001
+        return 0
+
+
+def default_workdir(pack_path, game_dir=None):
+    """给「解压 + 备份」挑一个**放得下**的工作目录。
+
+    ⚠️ 绝不能用 `os.path.dirname(__file__)` 去推：打包成 onefile 之后 `__file__`
+    指向 **C 盘的 _MEIPASS 临时目录**，于是整个包会被解压到系统盘 —— 系统盘小就
+    直接 `[Errno 28] No space left on device`（2026-10-16 实机踩过：C 盘只剩几百 MB，
+    解压 5 GB 的 L44 包必失败）。
+
+    顺序（取第一个放得下的）：
+      1. 源码模式：沿用项目内 `<tools>/../tmp/ub_updater`（不改变原有开发流程）
+      2. 游戏根所在盘：`<游戏根>/../ub_work`
+      3. 包所在目录：`<包目录>/ub_work`
+
+    需要的空间按「包内条目解压后总大小 ×1.1 + 64 MB」估。
+    """
+    if not getattr(sys, "frozen", False):
+        return os.path.abspath(os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), '..', 'tmp', 'ub_updater'))
+
+    try:
+        need = int(sum(sz for _rel, sz in read_pack(pack_path)) * 1.1) + (64 << 20)
+    except Exception:                                          # noqa: BLE001
+        need = int(os.path.getsize(pack_path) * 1.2) + (64 << 20)
+
+    cands = []
+    if game_dir:
+        cands.append(os.path.join(os.path.dirname(os.path.abspath(game_dir)), 'ub_work'))
+    cands.append(os.path.join(os.path.dirname(os.path.abspath(pack_path)), 'ub_work'))
+
+    for c in cands:
+        c = os.path.abspath(c)
+        if _free_bytes(c) >= need:
+            return c
+    return os.path.abspath(cands[0])        # 都不够也返回首选，让上层如实报错
+
+
 # ---------------------------------------------------------------- apply
+_MODEL_DIRS = ('data_mods/omnimix/d3/model', 'data/d3/model')
+_TABLE_DIRS = ('data/d3/package', 'data_mods/omnimix/d3/package')
+_ENGINE_DLL = 'jb_org.dll'
+_UPDATE_LOCK = threading.RLock()   # GUI 可同时提交多个包，容量计算必须看到上一批结果。
+
+
+def _serialized_update(operation):
+    @wraps(operation)
+    def run(*args, **kwargs):
+        with _UPDATE_LOCK:
+            return operation(*args, **kwargs)
+    return run
+
+
+def _atlas_input(rel):
+    folder, _, name = rel.replace('\\', '/').lower().rpartition('/')
+    if folder in _MODEL_DIRS:
+        return bool(AC.GROUP_FILE.fullmatch(name))
+    return folder in _TABLE_DIRS and name in ('alldata.bin', 'allomni.bin')
+
+
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for block in iter(lambda: stream.read(1 << 20), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _texture_paths(game, future, engine):
+    """Resolve the post-update boot atlases using the package table and layer priority."""
+    def effective(rel):
+        return future.get(rel, game / rel)
+
+    hook = effective('jubeat.dll')
+    groups = AC.boot_groups(engine, hook.read_bytes() if hook.is_file() else b'')
+    registered = {}
+    has_tables = False
+    for folder in _TABLE_DIRS:
+        for name in ('alldata.bin', 'allomni.bin'):
+            table = effective(folder + '/' + name)
+            if table.is_file():
+                rows, _ = _tlkp_rows(table.read_bytes())
+                has_tables = True
+                for key, file, _ in rows:
+                    if AC.GROUP_NAMES.fullmatch(key.upper().encode('latin1')) and AC.GROUP_FILE.fullmatch(file):
+                        registered[key.upper()] = file.lower()
+
+    if groups is None:
+        # Unknown layouts are counted conservatively. They never receive a blind patch.
+        names = set(registered.values())
+        for folder in _MODEL_DIRS:
+            names.update(p.name.lower() for p in (game / folder).glob('*.bin')
+                         if AC.GROUP_FILE.fullmatch(p.name))
+        names.update(Path(rel).name for rel in future if AC.GROUP_FILE.fullmatch(Path(rel).name))
+    else:
+        names = {registered.get(key, 'tex_' + key.lower() + '.bin') for key in groups
+                 if not has_tables or key in registered}
+
+    for name in sorted(names):
+        for folder in _MODEL_DIRS:
+            path = effective(folder + '/' + name)
+            if path.is_file():
+                yield path
+                break
+
+
+def _plan_atlas_capacity(game_dir, updates, engine_override=None):
+    game = Path(game_dir)
+    future = {rel.replace('\\', '/').lower(): Path(src) for rel, _, src in updates}
+    changes_groups = any(_atlas_input(rel) for rel in future)
+    if engine_override is None and not changes_groups and _ENGINE_DLL not in future:
+        return None, None
+
+    target = game / _ENGINE_DLL
+    original = target.read_bytes() if target.is_file() else b''
+    source = future.get(_ENGINE_DLL)
+    engine = engine_override if engine_override is not None else source.read_bytes() if source else original
+    textures = sum(AC.texture_count(path) for path in _texture_paths(game, future, engine))
+    current = AC.capacity(engine)
+    required = textures + AC.UI_RESERVE
+    if engine_override is not None or source is not None:
+        # A new official image must retain a previously verified expansion.
+        required = max(required, AC.capacity(original) or 0)
+    patched = None
+    if required > (current or AC.STOCK_LIMIT):
+        patched = AC.expand(engine, required)
+    return {'textures': textures, 'required': required, 'before': current,
+            'after': AC.EXPANDED_LIMIT if patched is not None else current,
+            'expanded': patched is not None}, patched
+
+
+def _atomic_install(source, destination):
+    """A failed copy must not leave a partially written live resource."""
+    directory = os.path.dirname(destination)
+    os.makedirs(directory, exist_ok=True)
+    fd, temp = tempfile.mkstemp(prefix='.ub-install-', dir=directory)
+    os.close(fd)
+    try:
+        shutil.copy2(source, temp)
+        os.replace(temp, destination)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def _apply_files(plan, game_dir, backup_dir):
+    """Back up the complete batch before replacing files and undo partial writes."""
+    destinations = []
+    for rel, _, source in plan['apply']:
+        dest = os.path.join(game_dir, rel.replace('/', os.sep))
+        backup = None
+        if os.path.exists(dest):
+            backup = os.path.join(backup_dir, rel.replace('/', os.sep))
+            os.makedirs(os.path.dirname(backup), exist_ok=True)
+            shutil.copy2(dest, backup)
+            plan['backup'].append(rel)
+        destinations.append((source, dest, backup))
+    installed = []
+    try:
+        for source, dest, backup in destinations:
+            _atomic_install(source, dest)
+            installed.append((dest, backup))
+    except (OSError, KeyboardInterrupt) as error:
+        failures = []
+        for dest, backup in reversed(installed):
+            try:
+                if backup:
+                    _atomic_install(backup, dest)
+                else:
+                    os.unlink(dest)
+            except OSError as ex:
+                failures.append(str(ex))
+        if failures:
+            raise RuntimeError("安装失败且部分文件回退失败；备份：%s\n%s"
+                               % (backup_dir, '\n'.join(failures))) from error
+        raise
+
+
+@_serialized_update
 def do_apply(pack_path, game_dir, dry_run=False, allow_delete=False,
              workdir=None, backup_root=None):
     game_dir = os.path.abspath(game_dir)
     if not os.path.isdir(game_dir):
         raise SystemExit('游戏目录不存在：%s' % game_dir)
-    workdir = workdir or os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                      '..', 'tmp', 'ub_updater')
+    workdir = workdir or default_workdir(pack_path, game_dir)
     workdir = os.path.abspath(workdir)
     backup_root = backup_root or os.path.join(workdir, 'backup')
 
     src = extract_pack(pack_path, os.path.join(workdir, 'extract'))
     entries = read_pack(pack_path)
 
-    stamp = time.strftime('%Y%m%d_%H%M%S')
     plan = {'apply': [], 'skip_marker': [], 'missing_src': [], 'backup': []}
     for rel, size in entries:
         s = os.path.join(src, rel.replace('/', os.sep))
@@ -241,6 +437,20 @@ def do_apply(pack_path, game_dir, dry_run=False, allow_delete=False,
             plan['skip_marker'].append((rel, size))
             continue
         plan['apply'].append((rel, size, s))
+
+    capacity, patched = _plan_atlas_capacity(game_dir, plan['apply'])
+    if capacity is not None:
+        plan['atlas_capacity'] = capacity
+        print('  分组纹理：%d 张，含 UI 预留预计需要 %d 个索引。'
+              % (capacity['textures'], capacity['required']))
+        if capacity['expanded']:
+            print('  纹理表自动扩容：%d → %d'
+                  % (capacity['before'], capacity['after']))
+    if patched is not None:
+        previous = next((src for rel, _, src in plan['apply'] if rel.lower() == _ENGINE_DLL),
+                        os.path.join(game_dir, _ENGINE_DLL))
+        plan['apply'] = [(_ENGINE_DLL, len(patched), previous)] + [
+            item for item in plan['apply'] if item[0].lower() != _ENGINE_DLL]
 
     print('=== 更新计划 %s ===' % ('(DRY RUN 不写盘)' if dry_run else ''))
     print('  将写入   : %d 个文件' % len(plan['apply']))
@@ -256,21 +466,34 @@ def do_apply(pack_path, game_dir, dry_run=False, allow_delete=False,
     if dry_run:
         return plan
 
-    for rel, size, s in plan['apply']:
-        d = os.path.join(game_dir, rel.replace('/', os.sep))
-        os.makedirs(os.path.dirname(d), exist_ok=True)
-        if os.path.exists(d):
-            b = os.path.join(backup_root, stamp, rel.replace('/', os.sep))
-            os.makedirs(os.path.dirname(b), exist_ok=True)
-            shutil.copy2(d, b)
-            plan['backup'].append(rel)
-        shutil.copy2(s, d)
+    os.makedirs(backup_root, exist_ok=True)
+    backup_dir = tempfile.mkdtemp(prefix=time.strftime('%Y%m%d_%H%M%S_'), dir=backup_root)
+    stamp = os.path.basename(backup_dir)
+    if patched is None:
+        _apply_files(plan, game_dir, backup_dir)
+    else:
+        # Stage on the configured work drive. The original is backed up with the resources.
+        with tempfile.TemporaryDirectory(prefix='atlas-', dir=workdir) as stage:
+            patch_file = Path(stage) / _ENGINE_DLL
+            patch_file.write_bytes(patched)
+            saved = plan['apply'][0]
+            plan['apply'][0] = (_ENGINE_DLL, len(patched), str(patch_file))
+            try:
+                _apply_files(plan, game_dir, backup_dir)
+            finally:
+                plan['apply'][0] = saved
+    plan['backup_dir'] = backup_dir
+    backed_up = set(plan['backup'])
+    added_atlases = {rel: _file_sha256(os.path.join(game_dir, rel.replace('/', os.sep)))
+                     for rel, _, _ in plan['apply'] if _atlas_input(rel) and rel not in backed_up}
     print('\n  已写入 %d 个文件，被覆盖的原件备份在 %s' % (len(plan['apply']), backup_root))
     with open(os.path.join(workdir, 'last_apply_%s.json' % stamp), 'w', encoding='utf-8') as f:
         json.dump({'pack': pack_path, 'game': game_dir, 'stamp': stamp,
                    'applied': [a for a, _, _ in plan['apply']],
                    'skipped_markers': [a for a, _ in plan['skip_marker']],
-                   'backed_up': plan['backup']}, f, ensure_ascii=False, indent=1)
+                   'backed_up': plan['backup'], 'atlas_capacity': capacity,
+                   'added_atlas_files': added_atlases},
+                  f, ensure_ascii=False, indent=1)
     return plan
 
 
@@ -376,8 +599,7 @@ def do_build(pack_path, game_dir=None, out_root=None, workdir=None):
     if not os.path.exists(pack_path):
         raise SystemExit('找不到：%s' % pack_path)
     stem = os.path.splitext(os.path.basename(pack_path.rstrip('\\/')))[0]
-    workdir = os.path.abspath(workdir or os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), '..', 'tmp', 'ub_updater'))
+    workdir = os.path.abspath(workdir or default_workdir(pack_path, game_dir or DEFAULT_GAME))
     out_dir = os.path.abspath(out_root or os.path.join(
         os.path.dirname(pack_path), stem + '_ready'))
     # ★ 先建输出目录：否则「空包 / 无 data 目录 / 路径错位」时写 应用说明.txt 会抛 FileNotFoundError
@@ -602,6 +824,7 @@ def list_pack_dlls(pack_path):
     return out
 
 
+@_serialized_update
 def apply_new_dll(dll_new, game_dir, target_rel='jb_org.dll',
                   backup_root=None, patch=True):
     """把官方新版 DLL 装到游戏里并**重新打补丁**。
@@ -625,6 +848,15 @@ def apply_new_dll(dll_new, game_dir, target_rel='jb_org.dll',
         return res
     tgt = os.path.join(game_dir, target_rel)
     res["target"] = tgt
+    expanded = None
+    if target_rel.lower() == _ENGINE_DLL:
+        try:
+            capacity, expanded = _plan_atlas_capacity(
+                game_dir, [], engine_override=Path(dll_new).read_bytes())
+            res['atlas_capacity'] = capacity
+        except (OSError, ValueError, struct.error) as ex:
+            res["error"] = "新版 DLL 的图集容量校验失败：%s" % ex
+            return res
     # 1) 备份
     if os.path.exists(tgt):
         stamp = time.strftime('%Y%m%d_%H%M%S')
@@ -639,7 +871,13 @@ def apply_new_dll(dll_new, game_dir, target_rel='jb_org.dll',
             return res
     # 2) 复制为新本体
     try:
-        shutil.copy2(dll_new, tgt)
+        if expanded is None:
+            _atomic_install(dll_new, tgt)
+        else:
+            with tempfile.TemporaryDirectory(prefix='atlas-', dir=os.path.dirname(tgt)) as stage:
+                patch_file = Path(stage) / _ENGINE_DLL
+                patch_file.write_bytes(expanded)
+                _atomic_install(patch_file, tgt)
     except OSError as ex:
         res["error"] = "写入失败：%s" % ex
         return res
@@ -712,6 +950,7 @@ def verify_dll(dll_path, patch_too=False):
     return state
 
 
+@_serialized_update
 def do_rollback(workdir, stamp=None, list_only=False):
     backup_root = os.path.join(workdir, 'backup')
     if not os.path.isdir(backup_root):
@@ -732,6 +971,23 @@ def do_rollback(workdir, stamp=None, list_only=False):
     game = os.environ.get('UB_GAME') or DEFAULT_GAME
     if not os.path.isdir(game):
         raise SystemExit('请设置环境变量 UB_GAME 或用 --game 指定游戏目录')
+    receipt = Path(workdir) / ('last_apply_%s.json' % stamp)
+    if receipt.is_file():
+        info = json.loads(receipt.read_text(encoding='utf-8'))
+        added = info.get('added_atlas_files') or {}
+        if added and Path(info['game']).resolve() != Path(game).resolve():
+            raise ValueError('此批次属于另一个游戏目录：%s' % info['game'])
+        remove = []
+        for rel, digest in added.items():
+            if not _atlas_input(rel):
+                raise ValueError('备份记录中的图集路径无效：%s' % rel)
+            path = Path(game) / rel
+            if path.is_file():
+                if _file_sha256(path) != digest:
+                    raise ValueError('图集已被后续更新修改，请先回滚较新的批次：%s' % rel)
+                remove.append(path)
+        for file in remove:
+            file.unlink()
     n = 0
     for dp, _dn, fns in os.walk(src):
         for f in fns:
@@ -781,7 +1037,10 @@ def _cli():
     if a.cmd == 'scan':
         do_scan(a.pack, a.json)
     elif a.cmd == 'apply':
-        do_apply(a.pack, a.game, a.dry_run, a.allow_delete, a.workdir, a.backup_root)
+        try:
+            do_apply(a.pack, a.game, a.dry_run, a.allow_delete, a.workdir, a.backup_root)
+        except (ValueError, struct.error) as ex:
+            raise SystemExit(str(ex))
     elif a.cmd == 'build':
         do_build(a.pack, a.game, a.out)
     elif a.cmd == 'verify-dll':
