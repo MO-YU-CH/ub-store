@@ -3,6 +3,7 @@
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from hashlib import sha256
+from math import hypot
 from pathlib import Path
 from struct import error as StructError
 import tempfile
@@ -207,6 +208,7 @@ class _Audio:
 
 class Player:
     LEAD = .65
+    HIT_DURATION = .22
 
     def __init__(self, root, title, playback, colors, game=None, runner=None):
         self.window = tk.Toplevel(root)
@@ -430,6 +432,33 @@ class Player:
         pos = width * self.position / self.timeline.duration
         c.create_line(pos, 0, pos, height, fill=self.c['fg'], width=2)
 
+    def _draw_hold(self, x, y, tx, ty, unit, color):
+        distance = hypot(x - tx, y - ty)
+        dx, dy = (x - tx) / distance, (y - ty) / distance
+        tip_x, tip_y = tx + dx * unit * .20, ty + dy * unit * .20
+        base_x, base_y = tx - dx * unit * .13, ty - dy * unit * .13
+        half_width = unit * .15
+        self.canvas.create_line(tip_x, tip_y, x, y, fill=color, width=max(2, unit * .055))
+        self.canvas.create_polygon(tip_x, tip_y,
+                                   base_x - dy * half_width, base_y + dx * half_width,
+                                   base_x + dy * half_width, base_y - dx * half_width,
+                                   fill=color, outline=self.c['bg'], width=2)
+
+    def _draw_hit(self, x, y, unit, age):
+        progress = age / self.HIT_DURATION
+        radius = unit * (.34 + .12 * progress)
+        c = self.canvas
+        light = c.winfo_rgb(self.c['warn'])
+        dark = c.winfo_rgb(self.c['bg2'])
+        color = '#%02x%02x%02x' % tuple(
+            round((a * (1 - progress) + b * progress) / 257) for a, b in zip(light, dark))
+        c.create_oval(x - radius, y - radius, x + radius, y + radius,
+                      outline=color, width=max(1, unit * .045 * (1 - progress)))
+        near, far = radius * .74, radius * .96
+        for dx, dy in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+            c.create_line(x + dx * near, y + dy * near, x + dx * far, y + dy * far,
+                          fill=color, width=max(1, unit * .035 * (1 - progress)), capstyle='round')
+
     def _draw(self):
         c = self.canvas
         c.delete('all')
@@ -453,18 +482,26 @@ class Player:
             c.create_rectangle(x - r, y - r, x + r, y + r, fill=self.c['bg2'],
                                outline=self.c['border'])
             c.create_text(x, y, text=str(panel + 1), fill=self.c['fg_dim'])
+
+        visible = []
+        hits = {}
         for note in self.timeline.notes:
             if note.start > self.position + self.LEAD:
                 break
-            if note.end < self.position - .075:
+            if note.end <= self.position - self.HIT_DURATION:
                 continue
             x, y = center(note.panel)
-            passed = self.position >= note.start
-            fill = self.c['accent2'] if passed else self.c['accent']
-            if note.end > note.start:
+            hit_age = self.position - (note.end if self.position >= note.end else note.start)
+            if 0 <= hit_age < self.HIT_DURATION:
+                hits[note.panel] = min(hit_age, hits.get(note.panel, hit_age))
+            fill = self.c['accent2'] if self.position >= note.start else self.c['accent']
+            if self.position - note.end <= .075:
+                visible.append((note, x, y, fill))
+            if note.end > note.start and self.position < note.end and note.tail != note.panel:
                 tx, ty = center(note.tail)
-                if note.tail != note.panel:
-                    c.create_line(tx, ty, x, y, arrow='last', fill=fill, width=5)
+                self._draw_hold(x, y, tx, ty, unit, fill)
+
+        for note, x, y, fill in visible:
             ratio = 1 - max(0., note.start - self.position) / self.LEAD
             if self.marker_frames and self.marker_photos:
                 frame = min(len(self.marker_photos) - 1, int(ratio * len(self.marker_photos)))
@@ -472,7 +509,10 @@ class Player:
             else:
                 r = unit * (.18 + .23 * ratio)
                 c.create_oval(x - r, y - r, x + r, y + r, outline=fill, width=3,
-                              fill=fill if passed else '')
+                              fill=fill if self.position >= note.start else '')
+        for panel, age in hits.items():
+            x, y = center(panel)
+            self._draw_hit(x, y, unit, age)
         self._draw_density()
         self.counter.configure(text='%d 键 · %.1f / %.1f 秒' % (
             len(self.timeline.notes), self.position, self.timeline.duration))

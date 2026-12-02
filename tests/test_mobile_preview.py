@@ -27,6 +27,60 @@ EVE = b'''       0,MEASURE ,       0
 '''
 
 
+class PreviewRenderingTests(unittest.TestCase):
+    def setUp(self):
+        self.player = preview.Player.__new__(preview.Player)
+        self.player.canvas = Mock()
+        self.player.canvas.winfo_width.return_value = 412
+        self.player.canvas.winfo_height.return_value = 412
+        self.player.canvas.winfo_rgb.side_effect = [(65535, 65535, 65535), (0, 0, 0)] * 16
+        self.player.counter = Mock()
+        self.player._draw_density = Mock()
+        self.player.marker_frames = ()
+        self.player.c = dict(bg='#000000', bg2='#000000', border='#333333', fg_dim='#777777',
+                             accent='#8899ff', accent2='#99ee88', warn='#ffffff')
+
+    def draw(self, position):
+        self.player.position = position
+        self.player.canvas.reset_mock()
+        self.player._draw()
+        return self.player.canvas
+
+    def test_hit_effect_follows_tap_time_and_works_with_marker_images(self):
+        self.player.timeline = preview.Timeline('EXT', (preview.Note(1, 0, 1, 0),), 2)
+        self.player.marker_frames = self.player.marker_photos = ('approach', 'ready')
+        self.player.marker_size = 92
+        canvas = self.draw(.96)
+        canvas.create_image.assert_called_once_with(56, 56, image='ready')
+        canvas.create_oval.assert_not_called()
+
+        canvas = self.draw(1.02)
+        canvas.create_image.assert_called_once_with(56, 56, image='ready')
+        first_ring = canvas.create_oval.call_args[0]
+        self.assertEqual(canvas.create_line.call_count, 4)
+        canvas = self.draw(1.16)
+        canvas.create_image.assert_not_called()
+        self.assertGreater(canvas.create_oval.call_args[0][2], first_ring[2])
+
+        self.draw(1.3).create_oval.assert_not_called()
+        self.draw(.96).create_oval.assert_not_called()
+
+    def test_hold_triangle_points_from_tail_to_head_and_disappears_at_release(self):
+        self.player.timeline = preview.Timeline('EXT', (preview.Note(1, 1, 2, 9),), 3)
+        canvas = self.draw(.8)
+        canvas.create_polygon.assert_called_once()
+        tip_x, tip_y, base_x1, base_y1, base_x2, base_y2 = canvas.create_polygon.call_args[0]
+        self.assertEqual(tip_x, (base_x1 + base_x2) / 2)
+        self.assertLess(tip_y, (base_y1 + base_y2) / 2)
+        self.assertEqual(canvas.create_line.call_args[0], (tip_x, tip_y, 156, 56))
+
+        self.assertEqual(self.draw(1.04).create_oval.call_count, 2)
+        self.draw(1.5).create_polygon.assert_called_once()
+        canvas = self.draw(2.12)
+        canvas.create_polygon.assert_not_called()
+        canvas.create_oval.assert_called_once()
+
+
 class MobilePreviewTests(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory(prefix='mobile-preview-', dir=Path(__file__).parent)
