@@ -345,6 +345,7 @@ class RemoteChartTest(unittest.TestCase):
         request = open_url.call_args[0][0]
         self.assertEqual('12600490', chart.seq_id)
         self.assertEqual(ub_lab.PUBLIC_RELAY_URL + '/chart/12600490', request.full_url)
+        self.assertEqual('application/json', request.get_header('Accept'))
         self.assertIsNone(request.get_header('X-ub-key'))
 
     def test_private_key_is_never_sent_to_public_relay(self):

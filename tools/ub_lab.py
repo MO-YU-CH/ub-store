@@ -326,7 +326,9 @@ def remote_chart(seq_id):
     if not base.startswith('https://'):
         return None
     try:
-        request = urllib.request.Request('%s/chart/%s' % (base, seq_id))
+        request = urllib.request.Request('%s/chart/%s' % (base, seq_id), headers={
+            'User-Agent': 'ub-store Lab chart client', 'Accept': 'application/json',
+        })
         if key:
             request.add_unredirected_header('X-Ub-Key', key)
         with urllib.request.urlopen(request, timeout=REMOTE_TIMEOUT) as response:
