@@ -1,6 +1,6 @@
 # ub-lab relay —— 自己架一个 Lab. 谱面取源
 
-中继负责向 Konami 获取并缓存 jubeat Lab. 谱面。Konami 账号保存在服务器上，客户端使用本机配置的中继密钥连接。
+中继负责向 Konami 获取并缓存 jubeat Lab. 谱面。公开下载服务先读取 Konami 的公开详情页，再通过本机中继取谱面。Konami 账号和私有中继密钥保存在服务器上。
 
 ## 为什么值得这么干
 
@@ -14,6 +14,7 @@
 | 文件 | 作用 |
 | --- | --- |
 | `ublab_relay.py` | 服务本体：`/health`、`/chart/<8位ID>`、`/ranking/<music_id>` |
+| `ublab_public.py` | 公开服务：`/health`、`/chart/<8位ID>`，在 `127.0.0.1:8100` 监听 |
 | `secrets.example.json` | 配置模板，复制成 `secrets.json` 后填真值（**不要提交 `secrets.json`**） |
 
 ## 部署
@@ -46,27 +47,30 @@ UNIT
 sudo systemctl daemon-reload && sudo systemctl enable --now ublab-relay
 ```
 
-监听地址使用 `127.0.0.1`。对外访问可通过 Caddy 或 nginx 提供 HTTPS 反向代理，例如：
+把 `ublab_public.py` 放到同一目录，并作为独立服务运行，例如复制上述 systemd 单元为 `ublab-public.service`，将 `ExecStart` 改为 `/usr/bin/python3 /home/ubuntu/ublab/ublab_public.py`。内网中继继续使用 `127.0.0.1:8099` 和已有的 `api_key`。
+
+在已有 HTTPS 站点配置公开路由：
 
 ```caddyfile
 relay.example.com {
-    handle_path /lab/* {
-        reverse_proxy 127.0.0.1:8099
+    handle_path /ub-lab/* {
+        reverse_proxy 127.0.0.1:8100
     }
 }
 ```
 
-`handle_path` 会剥掉 `/lab` 前缀，中继地址为 `https://relay.example.com/lab`。
+`handle_path` 会剥掉 `/ub-lab` 前缀，公开中继地址为 `https://relay.example.com/ub-lab`。
 
 ## 验证
 
 ```bash
-curl -fsS https://relay.example.com/lab/health
+curl -fsS https://relay.example.com/ub-lab/health
+curl -fsS https://relay.example.com/ub-lab/chart/12600490
 ```
 
 ## 客户端配置
 
-在客户端进程的环境中设置 `UB_LAB_RELAY_URL` 和 `UB_LAB_RELAY_KEY`。URL 使用 HTTPS，密钥由中继管理员提供，与服务端 `secrets.json` 的 `api_key` 一致。客户端在这两项配置齐备时才启用中继。使用自填 Lab. 账号也可以直连。
+发布版预设了公开 HTTPS 下载地址。自建时可设置 `UB_LAB_PUBLIC_RELAY_URL`。需要使用私有中继的环境仍可同时设置 `UB_LAB_RELAY_URL` 和 `UB_LAB_RELAY_KEY`。
 
 ## 状态码约定（客户端依赖这个）
 
@@ -75,6 +79,7 @@ curl -fsS https://relay.example.com/lab/health
 | 200 | 取到了（`cached` 表示是否命中缓存） | 使用 |
 | 403 | `X-Ub-Key` 不对 | 回落直连 |
 | 404 | 服务器问过 Konami，Konami 说这张取不到 | **直接报错，不再重试** |
+| 429 | 公开中继正在处理另一个尚未缓存的谱面 | 提示稍后重试 |
 | 502 | 服务器内部异常 | 回落直连 |
 
 把 404 和 502 分开是有意的：谱面被作者删掉时，用户应该看到 Konami 的原话，

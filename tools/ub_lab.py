@@ -28,7 +28,8 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 API = 'https://ayy-web.mo.konami.net/ayy/api/index.php'
 LAB_URL = 'https://p.eagate.573.jp/game/jubeat/lab/p/fumen_detail.html'
 
-REMOTE_TIMEOUT = 45
+PUBLIC_RELAY_URL = 'https://dlsite.momo-yu.com/ub-lab'
+REMOTE_TIMEOUT = 65
 
 OS_VERSION = 'Android OS 9 / API-28 (PQ3B.190801.07131748/G9650ZHU2ARC6)'
 USER_AGENT = OS_VERSION + '/REDMI 25060RK16C/2021.3.45f2/Adreno (TM) 750'
@@ -320,13 +321,24 @@ def remote_chart(seq_id):
     base = os.environ.get('UB_LAB_RELAY_URL', '').strip().rstrip('/')
     key = os.environ.get('UB_LAB_RELAY_KEY', '').strip()
     if not key or not base.startswith('https://'):
+        base = os.environ.get('UB_LAB_PUBLIC_RELAY_URL', PUBLIC_RELAY_URL).strip().rstrip('/')
+        key = ''
+    if not base.startswith('https://'):
         return None
     try:
         request = urllib.request.Request('%s/chart/%s' % (base, seq_id))
-        request.add_unredirected_header('X-Ub-Key', key)
+        if key:
+            request.add_unredirected_header('X-Ub-Key', key)
         with urllib.request.urlopen(request, timeout=REMOTE_TIMEOUT) as response:
-            answer = json.loads(response.read().decode('utf-8'))
+            if urllib.parse.urlsplit(response.geturl()).scheme != 'https':
+                return None
+            body = response.read(4 * _CHART_LIMIT + 1)
+            if len(body) > 4 * _CHART_LIMIT:
+                return None
+            answer = json.loads(body.decode('utf-8'))
     except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            raise RuntimeError('公开谱面服务繁忙，请稍后重试。') from exc
         if exc.code == 404:
             try:
                 detail = json.loads(exc.read().decode('utf-8'))
@@ -358,7 +370,7 @@ def _direct_result(account, seq_id):
 def download(account, seq_id):
     """取一张谱面，按三级顺序：用户自己的账号 → 中继 → 内置凭据。
 
-    优先使用用户保存的账号。配置了中继时，可以在直连网络不可用或没有自填账号时使用。
+    优先使用用户保存的账号。没有自填账号或直连网络不可用时使用中继。
     私有构建可附带一个兜底账号，在中继不可用时使用。
     """
     seq_id = seq_page(seq_id)
@@ -369,7 +381,7 @@ def download(account, seq_id):
     if result is None and account is not None and not own:
         result = _direct_result(account, seq_id)   # 中继不可用，内置令牌兜底
     if result is None:
-        raise RuntimeError('中继服务器不可用，且没有本地账号可以直连。')
+        raise RuntimeError('公开谱面服务暂不可用，请稍后重试。')
     eve = result.get('fumen_data') or ''
     if not eve.strip():
         raise RuntimeError('谱面 %s 没有返回音符数据。' % seq_id)

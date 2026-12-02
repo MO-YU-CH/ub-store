@@ -322,8 +322,11 @@ class RemoteChartTest(unittest.TestCase):
         self.addCleanup(relay_settings.stop)
 
     def _relay(self, payload):
-        return mock.patch.object(ub_lab.urllib.request, 'urlopen',
-                                 return_value=_Reply(payload))
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.geturl.return_value = self.relay_url
+        response.read.return_value = payload
+        return mock.patch.object(ub_lab.urllib.request, 'urlopen', return_value=response)
 
     def test_uses_the_relay_when_it_answers(self):
         payload = json.dumps({'ok': True, 'chart': self.chart}).encode('utf-8')
@@ -334,13 +337,25 @@ class RemoteChartTest(unittest.TestCase):
         self.assertEqual(self.relay_key, request.get_header('X-ub-key'))
         self.assertNotIn('X-ub-key', request.headers)
 
-    def test_disabled_without_https_url_and_key(self):
-        for setting in ({'UB_LAB_RELAY_URL': ''}, {'UB_LAB_RELAY_KEY': ''},
-                        {'UB_LAB_RELAY_URL': 'http://relay.example.test/lab'}):
-            with self.subTest(setting=setting), mock.patch.dict(ub_lab.os.environ, setting):
-                with mock.patch.object(ub_lab.urllib.request, 'urlopen') as open_url:
-                    self.assertIsNone(ub_lab.remote_chart('12600490'))
-                open_url.assert_not_called()
+    def test_public_relay_downloads_without_account_or_key(self):
+        payload = json.dumps({'ok': True, 'chart': self.chart}).encode('utf-8')
+        with mock.patch.dict(ub_lab.os.environ, {}, clear=True):
+            with self._relay(payload) as open_url:
+                chart = ub_lab.download(None, '12600490')
+        request = open_url.call_args[0][0]
+        self.assertEqual('12600490', chart.seq_id)
+        self.assertEqual(ub_lab.PUBLIC_RELAY_URL + '/chart/12600490', request.full_url)
+        self.assertIsNone(request.get_header('X-ub-key'))
+
+    def test_private_key_is_never_sent_to_public_relay(self):
+        payload = json.dumps({'ok': True, 'chart': self.chart}).encode('utf-8')
+        settings = {'UB_LAB_RELAY_URL': 'http://relay.example.test/lab',
+                    'UB_LAB_PUBLIC_RELAY_URL': 'https://public.example.test'}
+        with mock.patch.dict(ub_lab.os.environ, settings), self._relay(payload) as open_url:
+            self.assertEqual(self.chart, ub_lab.remote_chart('12600490'))
+        request = open_url.call_args[0][0]
+        self.assertEqual(settings['UB_LAB_PUBLIC_RELAY_URL'] + '/chart/12600490', request.full_url)
+        self.assertIsNone(request.get_header('X-ub-key'))
 
     def test_network_failure_falls_back(self):
         with mock.patch.object(ub_lab.urllib.request, 'urlopen',
@@ -424,7 +439,7 @@ class RemoteChartTest(unittest.TestCase):
         with mock.patch.object(ub_lab, 'remote_chart', return_value=None):
             with self.assertRaises(RuntimeError) as caught:
                 ub_lab.download(None, '12600490')
-        self.assertIn('中继服务器不可用', str(caught.exception))
+        self.assertIn('公开谱面服务暂不可用', str(caught.exception))
 
     def test_relay_404_is_reported_not_silently_retried(self):
         import io

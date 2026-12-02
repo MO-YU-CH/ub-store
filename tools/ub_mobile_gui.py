@@ -356,7 +356,7 @@ class MobilePage:
         entry = self._selected()
         if entry is None or not (entry.source or entry.lab_id):
             return
-        # 已配置中继时，可以在没有本地账号的情况下下载。
+        # 没有本地账号时，公开谱面由中继提供。
         account = self.account if not entry.source else None
         self.status('正在下载谱面…')
         cache = self.cache()
