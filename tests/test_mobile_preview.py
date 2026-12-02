@@ -5,13 +5,15 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import ub_chart as uc
+import ub_game_music as game_music
 import ub_mobile as mobile
 import ub_preview as preview
 
@@ -68,6 +70,55 @@ class MobilePreviewTests(unittest.TestCase):
         self.assertTrue(decode.call_args[0][0].startswith(b'OggS'))
         player.close()
         self.assertFalse(sound.exists())
+
+    def test_saved_lab_preview_loads_full_game_audio(self):
+        base = self.root / 'game'
+        music = base / 'data/music_info/music_info.xml'
+        music.parent.mkdir(parents=True)
+        reading = 'キマグレロマンティック'.encode('cp932').hex()
+        music.write_text('<root><data><music_id>11009939</music_id><name_string>' + reading +
+                         '</name_string></data></root>', encoding='utf-8')
+        folder = mobile.save_download(mobile.Entry(str(self.eve), '気まぐれロマンティック',
+                                                  lab_id='32314060'), self.root / 'cache')
+        cached = mobile.saved_lab_chart(folder)
+        main = preview.audio_tools.build_bmp(b'\1\0' * 32, 32, 1, 48000)
+        short = preview.audio_tools.build_bmp(b'\1\0' * 16, 16, 1, 48000)
+        bundle = SimpleNamespace(audio_members=lambda: [SimpleNamespace(name='idx.bin', data=short),
+                                                        SimpleNamespace(name='bgm.bin', data=main)])
+        with patch.object(uc, 'MiscIfs', side_effect=[ValueError('broken overlay'), bundle]) as reader:
+            player = preview.prepare_mobile(cached, self.root / 'preview', game=base)
+        self.addCleanup(player.close)
+        self.assertEqual(reader.call_count, 2)
+        self.assertEqual(Path(reader.call_args[1]['path']),
+                         base / 'data/ifs_pack/d1100993/11009939_msc.ifs')
+        wave, label = player.sounds[0]
+        self.assertEqual('游戏音源 · 11009939_msc.ifs', label)
+        import wave as wav
+        with wav.open(str(wave), 'rb') as stream:
+            self.assertEqual(32, stream.getnframes())
+
+    def test_emblem_title_resolves_song_with_an_unrelated_reading(self):
+        music = self.root / 'data/music_info/music_info.xml'
+        music.parent.mkdir(parents=True)
+        music.write_text('<root><data><music_id>10000041</music_id><name_string>Alt reading</name_string>'
+                         '</data></root>', encoding='utf-8')
+        emblem = self.root / 'data/emblem-info/emblem-info.xml'
+        emblem.parent.mkdir()
+        emblem.write_text('''<?xml version="1.0" encoding="Shift_JIS"?>
+<root><data><music_id>10000041</music_id><name>【メイン】 オリジナルのSnow Goose</name></data></root>''',
+                          encoding='cp932')
+        self.assertEqual('10000041_msc.ifs', game_music.audio_packages(self.root, 'Snow Goose')[0].name)
+        self.assertEqual((), game_music.audio_packages(self.root, 'Snow Goose [2]'))
+
+    def test_downloaded_lab_card_uses_same_preview_preparation(self):
+        from ub_store_gui import StoreGUI
+
+        entry = mobile.Entry(str(self.eve), 'Song', lab_id='32314060')
+        folder = mobile.save_download(entry, self.root / 'cache')
+        gui = SimpleNamespace(preview_file=Mock())
+        StoreGUI.preview_downloaded(gui, {'dir': folder})
+        gui.preview_file.assert_called_once_with(Path(folder) / 'chart.eve', 'Song',
+                                                 lab_entry=mobile.saved_lab_chart(folder))
 
     def test_https_catalog_resolves_chart_and_reads_no_session_credentials(self):
         listing = json.dumps({'version': 1, 'charts': [

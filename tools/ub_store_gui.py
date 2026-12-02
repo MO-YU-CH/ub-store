@@ -31,6 +31,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import ub_store as S
+import ub_mobile as Mobile
 from ub_mobile_gui import MobilePage
 import ub_preview as Preview
 try:
@@ -1824,7 +1825,7 @@ class StoreGUI:
     def on_downloaded_select(self, item, _idx=None):
         self.selected_downloaded = item
 
-    def preview_file(self, path, title=None, audio=None):
+    def preview_file(self, path, title=None, audio=None, lab_entry=None):
         path = Path(path)
         game = self.game_dir
         workdir = Path(S.DATA_DIR) / "preview"
@@ -1838,7 +1839,12 @@ class StoreGUI:
             self.set_status("谱面预览失败")
             messagebox.showerror("谱面预览", str(error), parent=self.root)
 
-        self.async_.run(lambda: Preview.prepare_file(path, workdir, audio), done, fail)
+        def work():
+            if lab_entry:
+                return Preview.prepare_mobile(lab_entry, workdir, game=game)
+            return Preview.prepare_file(path, workdir, audio)
+
+        self.async_.run(work, done, fail)
 
     def choose_preview_file(self):
         path = filedialog.askopenfilename(parent=self.root, title="打开谱面预览",
@@ -1848,6 +1854,9 @@ class StoreGUI:
 
     def preview_downloaded(self, item):
         original = Path(item["dir"]) / "chart.eve"
+        entry = Mobile.saved_lab_chart(original.parent) if original.is_file() else None
+        if entry:
+            return self.preview_file(original, entry.title, lab_entry=entry)
         path = original if original.is_file() else item.get("mc")
         if path:
             self.preview_file(path, item.get("title"), item.get("audio"))

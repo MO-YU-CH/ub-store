@@ -432,22 +432,27 @@ def save_download(entry, cache, audio_path=''):
     return str(target)
 
 
+def saved_lab_chart(folder):
+    folder = Path(folder)
+    try:
+        data = json.loads((folder / 'lab.json').read_text(encoding='utf-8'))
+        lab_id = data['lab_id']
+        file = folder / 'chart.eve'
+        if not isinstance(lab_id, str) or re.fullmatch(r'[0-9]{8}', lab_id) is None or not file.is_file():
+            return None
+        audio_name = str(data.get('audio') or '')
+        audio = (folder / audio_name) if audio_name and Path(audio_name).name == audio_name else None
+        return Entry(str(file), str(data['title']), str(data['artist']), str(data['author']),
+                     str(data['difficulty']), lab_id, str(audio) if audio and audio.is_file() else '',
+                     str(data.get('chart_title') or ''))
+    except (OSError, KeyError, AttributeError, TypeError, ValueError):
+        return None
+
+
 def saved_lab_charts(cache):
     rows = {}
     for meta in sorted(Path(cache).glob('mobile-*/lab.json')):
-        try:
-            data = json.loads(meta.read_text(encoding='utf-8'))
-            lab_id = data['lab_id']
-            if not isinstance(lab_id, str) or re.fullmatch(r'[0-9]{8}', lab_id) is None:
-                continue
-            file = meta.with_name('chart.eve')
-            if not file.is_file():
-                continue
-            audio_name = str(data.get('audio') or '')
-            audio = meta.with_name(audio_name) if audio_name and Path(audio_name).name == audio_name else None
-            rows[lab_id] = Entry(str(file), str(data['title']), str(data['artist']), str(data['author']),
-                                 str(data['difficulty']), lab_id, str(audio) if audio and audio.is_file() else '',
-                                 str(data.get('chart_title') or ''))
-        except (OSError, KeyError, AttributeError, TypeError, ValueError):
-            continue
+        entry = saved_lab_chart(meta.parent)
+        if entry:
+            rows[entry.lab_id] = entry
     return rows

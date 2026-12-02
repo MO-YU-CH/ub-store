@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
+from struct import error as StructError
 import tempfile
 from time import monotonic
 import tkinter as tk
@@ -11,6 +12,7 @@ from tkinter import filedialog, ttk
 
 import ub_audio as audio_tools
 import ub_chart as charts
+import ub_game_music as game_music
 import ub_markers as markers
 import ub_mobile as mobile
 
@@ -95,7 +97,7 @@ class Playback:
         self.storage.cleanup()
 
 
-def _prepare(timelines, sources, workdir):
+def _prepare(timelines, sources, workdir, missing_audio='没有随谱音频'):
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     scratch = tempfile.TemporaryDirectory(prefix='audio-', dir=str(workdir))
@@ -104,7 +106,7 @@ def _prepare(timelines, sources, workdir):
     try:
         for i, candidate in enumerate(sources):
             if not candidate:
-                sounds.append((None, '没有随谱音频'))
+                sounds.append((None, missing_audio))
                 continue
             label, data = candidate
             name = Path(label).name
@@ -151,14 +153,25 @@ def prepare_file(path, workdir, audio=None):
     return _prepare(timelines, sources, workdir)
 
 
-def prepare_mobile(entry, workdir):
+def prepare_mobile(entry, workdir, game=None):
     events, _ = mobile.fetch_chart(entry)
     try:
         song = mobile.read_audio(entry)
     except (OSError, ValueError):
         # An unavailable companion file must not prevent a chart-only preview.
         song = None
-    return _prepare([from_eve(events, entry.difficulty)], [song], workdir)
+    missing_audio = '没有随谱音频'
+    if not song and entry.lab_id and game:
+        missing_audio = '游戏目录中未匹配到可播放的音源'
+        for path in game_music.audio_packages(game, entry.title):
+            try:
+                game_sound = _main_sound(charts.MiscIfs(path=str(path)))
+            except (OSError, ValueError, StructError):
+                continue
+            if game_sound:
+                song = ('游戏音源 · ' + path.name, game_sound[1])
+                break
+    return _prepare([from_eve(events, entry.difficulty or 'EVE')], [song], workdir, missing_audio)
 
 
 class _Audio:

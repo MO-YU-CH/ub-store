@@ -338,7 +338,7 @@ class MobilePage:
         game = self.game_dir()
 
         def work():
-            return preview.prepare_mobile(entry, self.preview_dir)
+            return preview.prepare_mobile(entry, self.preview_dir, game=game)
 
         def done(playback):
             self.status('已打开谱面预览')
