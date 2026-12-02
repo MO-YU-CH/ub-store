@@ -19,14 +19,21 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 import ub_chart as charts
 
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
 API = 'https://ayy-web.mo.konami.net/ayy/api/index.php'
 LAB_URL = 'https://p.eagate.573.jp/game/jubeat/lab/p/fumen_detail.html'
-USER_AGENT = ('Android OS 9 / API-28 (PQ3B.190801.07131748/G9650ZHU2ARC6)/REDMI 25060RK16C/'
-              '2021.3.45f2/Adreno (TM) 750')
+
+REMOTE_TIMEOUT = 45
+
+OS_VERSION = 'Android OS 9 / API-28 (PQ3B.190801.07131748/G9650ZHU2ARC6)'
+USER_AGENT = OS_VERSION + '/REDMI 25060RK16C/2021.3.45f2/Adreno (TM) 750'
 CLIENT_VERSION = '4.4.3'
+PLATFORM = 2
 
 # Static client keys recovered from the running client; not account credentials.
 KEY_REQUEST = bytes.fromhex('9f9461954c3d6f5dd31b73c6dce7457259e62df9c8305f4f1ab277894e8ab507')
@@ -36,6 +43,8 @@ _SEQ = re.compile(r'[0-9]{8}')
 _HOLD = re.compile(r'^\s*-?\d+\s*,\s*LONG\s*,\s*-?\d+\s*$', re.I)
 _CHART_LIMIT = 1 << 20
 _SSID_LIFETIME = 1800.0
+# 批量下载之间的间隔秒数：太快会被 Imperva 判成异常流量。
+_THROTTLE = 0.6
 
 
 @dataclass(frozen=True)
@@ -58,14 +67,32 @@ class Chart:
         return charts.parse_eve(self.eve.encode('utf-8'))
 
 
+def fetch(account, seq_id):
+    """Download and verify one Lab. chart; ``account`` may be ``None``.
+
+    ``None`` means "relay only" -- the GUI uses it when the user never supplied
+    a token, which is now the normal case because the relay holds the credential.
+    """
+    chart = download(account, seq_id)
+    try:
+        charts.parse_eve(chart.eve.encode('utf-8'))
+    except Exception as exc:
+        raise ValueError('Lab. 谱面 %s 无法解析：%s' % (chart.seq_id, exc)) from exc
+    return chart
+
+
 class Account:
     """Hold the mobile session: sign in once, refresh ``ssid`` when it expires."""
 
-    def __init__(self, token, device_id, proxy='', device_name='ub-store'):
+    def __init__(self, token, device_id, proxy='', device_name='ub-store', builtin=False):
         self.token = token.strip()
         self.device_id = device_id.strip()
         self.device_name = device_name
         self.proxy = proxy.strip()
+        # 内置凭据与"用户自己填的"走不同路线：内置的只是最后兜底，
+        # 让中继成为默认路径。见 download()。
+        self.builtin = builtin
+        self.player_id = ''
         self._ssid = ''
         self._expires = 0.0
 
@@ -79,6 +106,20 @@ class Account:
     def _post(self, body):
         request = urllib.request.Request(API, data=body, headers={
             'User-Agent': USER_AGENT, 'Content-Type': 'application/x-gzip'})
+        try:
+            return self._send(request)
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, OSError):
+            # 代理是「本机恰好开着它」才有用的东西：封存或配置文件里留下的端口，
+            # 换一台机器就没人监听。与其让下载整个失败，不如退回直连——
+            # Konami 的这个接口在国内可以直连，代理只是可选的加速。
+            if not self.proxy:
+                raise
+            self.proxy = ''
+            return self._send(request)
+
+    def _send(self, request):
         opener = self._opener()
         open_url = opener.open if opener else urllib.request.urlopen
         with open_url(request, timeout=30) as response:
@@ -118,14 +159,14 @@ class Account:
             return self.call(command, params, retry=False)
         return answer
 
+    def anonymous(self, command, params=None):
+        """Send a command with no session, which is how a new account starts."""
+        body = _encode(_envelope(command, params or {}, ''), KEY_REQUEST)
+        return _decode(self._post(body), KEY_RESPONSE)
+
     def chart(self, seq_id):
         """Download one Lab. chart, verified against the decoder used for imports."""
-        chart = download(self, seq_id)
-        try:
-            charts.parse_eve(chart.eve.encode('utf-8'))
-        except Exception as exc:
-            raise ValueError('Lab. 谱面 %s 无法解析：%s' % (chart.seq_id, exc)) from exc
-        return chart
+        return fetch(self, seq_id)
 
     def rankings(self, music_id):
         """Charts other players published for one arcade song id."""
@@ -152,8 +193,6 @@ def _unpad(data):
 
 
 def _aes(key, iv, data, encrypt):
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-
     worker = Cipher(algorithms.AES(key), modes.CBC(iv))
     run = worker.encryptor() if encrypt else worker.decryptor()
     return run.update(data) + run.finalize()
@@ -231,13 +270,106 @@ def seq_page(value):
     return text
 
 
-def download(account, seq_id):
-    seq_id = seq_page(seq_id)
-    answer = account.call('lab.DownloadSeq', {'fumen_id': seq_id})
+def enroll(proxy='', device_name='ub-store'):
+    """Create a brand-new guest account for this installation; no credentials.
+
+    This is exactly what the mobile client does the first time it starts:
+    ``IssueDeviceID`` hands out a device id, ``Regist`` creates the account and
+    returns its token, then ``SignIn`` turns that token into a session.
+    ``RegistAdId`` only feeds the advertising SDK and fails harmlessly without one.
+    """
+    account = Account('', '', proxy, device_name)
+    issued = account.anonymous('account.IssueDeviceID',
+                               {'os_version': OS_VERSION, 'platform': PLATFORM})
+    if issued.get('resultCode') != 200:
+        raise RuntimeError('设备标识申请失败：%s'
+                           % (issued.get('errorMessage') or issued.get('resultCode')))
+    device = str((issued.get('result') or {}).get('device_id') or '')
+    if not device:
+        raise RuntimeError('服务端没有返回设备标识。')
+
+    account.anonymous('account.RegistAdId', {
+        'adjust_id': uuid.uuid4().hex, 'is_stress_check': 0,
+        'ad_id': str(uuid.uuid4()), 'player_id': '', 'idfv': None})
+
+    created = account.anonymous('account.Regist', {
+        'os_version': OS_VERSION, 'lab_user_id': None, 'lab_user_password': None,
+        'uuid': None, 'platform': PLATFORM, 'os_id': '0'})
+    if created.get('resultCode') != 200:
+        raise RuntimeError('账号注册失败：%s'
+                           % (created.get('errorMessage') or created.get('resultCode')))
+    result = created.get('result') or {}
+    token = str(result.get('token') or '')
+    if not token:
+        raise RuntimeError('注册没有返回登录令牌。')
+    account.token, account.device_id = token, device
+    account.player_id = str(result.get('player_id') or '')
+    account.sign_in()
+    return account
+
+
+def remote_chart(seq_id):
+    """Ask the relay for one chart; ``None`` means "fall back to talking to Konami".
+
+    A network failure, a refused key or garbage all fall back, because a user
+    with a working token should still get their chart when the server is down or
+    moved.  A 404 is different: the relay reached Konami and Konami said no, so
+    repeating the same request locally would only fail again with a worse
+    message.
+    """
+    base = os.environ.get('UB_LAB_RELAY_URL', '').strip().rstrip('/')
+    key = os.environ.get('UB_LAB_RELAY_KEY', '').strip()
+    if not key or not base.startswith('https://'):
+        return None
+    try:
+        request = urllib.request.Request('%s/chart/%s' % (base, seq_id))
+        request.add_unredirected_header('X-Ub-Key', key)
+        with urllib.request.urlopen(request, timeout=REMOTE_TIMEOUT) as response:
+            answer = json.loads(response.read().decode('utf-8'))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            try:
+                detail = json.loads(exc.read().decode('utf-8'))
+            except (ValueError, OSError):
+                detail = {}
+            raise RuntimeError('谱面 %s 取不到：%s'
+                               % (seq_id, (detail or {}).get('error') or '服务器拒绝')) from exc
+        return None
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    if not isinstance(answer, dict) or not answer.get('ok'):
+        return None
+    chart = answer.get('chart')
+    return chart if isinstance(chart, dict) and chart.get('fumen_data') else None
+
+
+def _direct_result(account, seq_id):
+    """问 Konami 要一张谱面；连不上返回 ``None``，被明确拒绝则直接抛错。"""
+    try:
+        answer = account.call('lab.DownloadSeq', {'fumen_id': seq_id})
+    except (urllib.error.URLError, OSError):
+        return None                     # 网络层不通，交给中继
     if answer.get('resultCode') != 200:
         raise RuntimeError('谱面 %s 下载失败：%s'
                            % (seq_id, answer.get('errorMessage') or answer.get('resultCode')))
-    result = answer.get('result') or {}
+    return answer.get('result') or {}
+
+
+def download(account, seq_id):
+    """取一张谱面，按三级顺序：用户自己的账号 → 中继 → 内置凭据。
+
+    优先使用用户保存的账号。配置了中继时，可以在直连网络不可用或没有自填账号时使用。
+    私有构建可附带一个兜底账号，在中继不可用时使用。
+    """
+    seq_id = seq_page(seq_id)
+    own = account is not None and not account.builtin
+    result = _direct_result(account, seq_id) if own else None
+    if result is None:
+        result = remote_chart(seq_id)              # 404 会在这里直接抛出去
+    if result is None and account is not None and not own:
+        result = _direct_result(account, seq_id)   # 中继不可用，内置令牌兜底
+    if result is None:
+        raise RuntimeError('中继服务器不可用，且没有本地账号可以直连。')
     eve = result.get('fumen_data') or ''
     if not eve.strip():
         raise RuntimeError('谱面 %s 没有返回音符数据。' % seq_id)
@@ -276,16 +408,45 @@ def entry(chart, directory, title='', author='', difficulty='EXT'):
                         '', author, difficulty, chart.seq_id)
 
 
+def _sealed():
+    """The token sealed into this build; only decodable on the machine that made it."""
+    try:
+        import ub_seed
+    except ImportError:
+        return None
+    return ub_seed.unseal(ub_seed.default_path())
+
+
+def _shared():
+    """The token every copy of the build shares, so users never fill one in."""
+    try:
+        import ub_seed
+    except ImportError:
+        return None
+    return ub_seed.unseal(ub_seed.shared_path(), shared=True)
+
+
 def load_account(path):
-    """Read the locally stored token pair; it must never be committed."""
+    """Read the local token pair, then the machine-bound one, then the shared one.
+
+    A file the user filled in wins over both built-ins, so replacing the bundled
+    credential only means writing a normal ``lab_account.json``.  The shared
+    token is last on purpose: it is somebody else's account, and anything a user
+    supplies should beat it.
+    """
     try:
         data = json.loads(Path(path).read_text(encoding='utf-8'))
     except (OSError, ValueError):
-        return None
-    token, device = str(data.get('token') or ''), str(data.get('device_id') or '')
-    if not token or not device:
-        return None
-    return Account(token, device, str(data.get('proxy') or ''))
+        data = {}
+    if isinstance(data, dict):
+        token, device = str(data.get('token') or ''), str(data.get('device_id') or '')
+        if token and device:
+            return Account(token, device, str(data.get('proxy') or ''))
+    for values in (_sealed(), _shared()):
+        if values:
+            return Account(str(values['token']), str(values['device_id']),
+                           str(values.get('proxy') or ''), builtin=True)
+    return None
 
 
 def save_account(path, token, device_id, proxy=''):
@@ -310,7 +471,11 @@ def main(argv=None):
         parser.error('需要 --token 与 --device（或对应环境变量）。')
     account = Account(args.token, args.device, args.proxy)
     failed = 0
-    for value in args.ids:
+    for index, value in enumerate(args.ids):
+        if index:
+            # Konami 前面的 Imperva 会在一串密集请求之后整片回 HTTP 400，
+            # 连读命令都一起挡；留出间隔比事后重试便宜得多。
+            time.sleep(_THROTTLE)
         try:
             chart = account.chart(value)
             path = store(chart, args.out)

@@ -116,6 +116,10 @@ class DownloadTest(unittest.TestCase):
         self.account = ub_lab.Account('token-value', 'device-value')
         self.account._ssid = 'SSID-1'
         self.account._expires = 1e12
+        # 这些用例验证的是与 Konami 直连的那条路，绝不能让它们连上中继服务器。
+        offline = mock.patch.object(ub_lab, 'remote_chart', return_value=None)
+        offline.start()
+        self.addCleanup(offline.stop)
 
     def test_download_returns_chart_fields(self):
         with mock.patch.object(self.account, '_post',
@@ -159,8 +163,7 @@ class DownloadTest(unittest.TestCase):
                                 chart_title='谱面名')
         page = MobilePage.__new__(MobilePage)
         page._selected = mock.Mock(return_value=entry)
-        page.account = mock.Mock()
-        page.account.chart.return_value = chart
+        page.account = None          # 中继模式：没有本地账号也该能下
         page.runner = mock.Mock()
         page.runner.run.side_effect = lambda work, done, error: done(work())
         page.status = mock.Mock()
@@ -169,7 +172,8 @@ class DownloadTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(dir=str(Path(__file__).parent)) as directory:
             page.cache = lambda: directory
-            page._save()
+            with mock.patch.object(ub_lab, 'fetch', return_value=chart) as fetch:
+                page._save()
 
             raw = Path(directory) / 'lab-src' / ('lab-' + seq_id + '.eve')
             self.assertEqual(eve.encode('utf-8'), raw.read_bytes())
@@ -178,8 +182,46 @@ class DownloadTest(unittest.TestCase):
             events, _ = ub_mobile.fetch_chart(saved)
             self.assertIn((100, ub_lab.charts.CMD_PLAY, 8), events)
 
-        page.account.chart.assert_called_once_with(seq_id)
+        fetch.assert_called_once_with(None, seq_id)
         page.open_downloads.assert_called_once_with()
+
+
+class EnrollTest(unittest.TestCase):
+    def test_new_account_walks_the_anonymous_flow(self):
+        answers = [reply('account.IssueDeviceID', {'device_id': 'new-device'}),
+                   reply('account.RegistAdId', [], 803, 'ACC_117'),
+                   reply('account.Regist', {'token': 'fresh-token', 'player_id': 'ALAA-000-000-001'}),
+                   reply('account.SignIn', {'ssid': 'SSID-1', 'token': 'fresh-token'})]
+        with mock.patch.object(ub_lab.Account, '_post', side_effect=answers) as post:
+            account = ub_lab.enroll()
+        self.assertEqual(('fresh-token', 'new-device'), (account.token, account.device_id))
+        self.assertEqual('ALAA-000-000-001', account.player_id)
+        self.assertEqual('SSID-1', account.ssid())
+        self.assertEqual(4, post.call_count)
+
+    def test_missing_device_id_is_reported(self):
+        with mock.patch.object(ub_lab.Account, '_post',
+                               return_value=reply('account.IssueDeviceID', {})):
+            with self.assertRaises(RuntimeError) as caught:
+                ub_lab.enroll()
+        self.assertIn('设备标识', str(caught.exception))
+
+    def test_registration_refusal_is_reported(self):
+        answers = [reply('account.IssueDeviceID', {'device_id': 'new-device'}),
+                   reply('account.RegistAdId', [], 803, 'ACC_117'),
+                   reply('account.Regist', [], 500, 'INTERNAL')]
+        with mock.patch.object(ub_lab.Account, '_post', side_effect=answers):
+            with self.assertRaises(RuntimeError) as caught:
+                ub_lab.enroll()
+        self.assertIn('INTERNAL', str(caught.exception))
+
+    def test_advertising_failure_does_not_block_registration(self):
+        answers = [reply('account.IssueDeviceID', {'device_id': 'new-device'}),
+                   reply('account.RegistAdId', [], 803, 'ACC_117'),
+                   reply('account.Regist', {'token': 'fresh-token', 'player_id': 'P'}),
+                   reply('account.SignIn', {'ssid': 'SSID-1'})]
+        with mock.patch.object(ub_lab.Account, '_post', side_effect=answers):
+            self.assertEqual('fresh-token', ub_lab.enroll().token)
 
 
 class AccountFileTest(unittest.TestCase):
@@ -192,7 +234,214 @@ class AccountFileTest(unittest.TestCase):
                          (account.token, account.device_id, account.proxy))
 
     def test_missing_file_returns_none(self):
-        self.assertIsNone(ub_lab.load_account(Path(tempfile.gettempdir()) / 'no-such-lab.json'))
+        import ub_seed
+        absent = Path(tempfile.gettempdir()) / 'no-such-lab.json'
+        with mock.patch.object(ub_seed, 'default_path', return_value=absent.with_suffix('.dat')):
+            with mock.patch.object(ub_seed, 'shared_path',
+                                   return_value=absent.with_suffix('.shared')):
+                self.assertIsNone(ub_lab.load_account(absent))
+
+
+class _Reply(object):
+    def __init__(self, payload=b'payload'):
+        self._payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def read(self):
+        return self._payload
+
+
+class _Opener(object):
+    """Stands in for build_opener(); ``error`` is what its open() raises."""
+
+    def __init__(self, error=None, payload=b'payload'):
+        self.error = error
+        self.payload = payload
+
+    def open(self, request, timeout=None):
+        if self.error is not None:
+            raise self.error
+        return _Reply(self.payload)
+
+
+class ProxyFallbackTest(unittest.TestCase):
+    """A proxy baked into a seed or config file belongs to one machine only."""
+
+    def setUp(self):
+        import urllib.error
+        self.urlerror = urllib.error
+
+    def test_dead_proxy_falls_back_to_a_direct_request(self):
+        account = ub_lab.Account('token', 'device', 'http://127.0.0.1:9')
+        dead = _Opener(self.urlerror.URLError('connection refused'))
+        with mock.patch.object(ub_lab.urllib.request, 'build_opener', return_value=dead):
+            with mock.patch.object(ub_lab.urllib.request, 'urlopen',
+                                   return_value=_Reply(b'direct')) as direct:
+                self.assertEqual(b'direct', account._post(b'body'))
+        self.assertTrue(direct.called, '代理失败后没有退回直连')
+        self.assertEqual('', account.proxy, '退回之后不该继续带着坏代理')
+
+    def test_direct_failure_is_not_retried(self):
+        account = ub_lab.Account('token', 'device', '')
+        with mock.patch.object(ub_lab.urllib.request, 'urlopen',
+                               side_effect=self.urlerror.URLError('offline')) as direct:
+            with self.assertRaises(self.urlerror.URLError):
+                account._post(b'body')
+        self.assertEqual(1, direct.call_count)
+
+    def test_http_error_is_not_mistaken_for_a_dead_proxy(self):
+        import io
+        account = ub_lab.Account('token', 'device', 'http://127.0.0.1:10808')
+        failure = self.urlerror.HTTPError(ub_lab.API, 500, 'boom', {}, io.BytesIO(b''))
+        with mock.patch.object(ub_lab.urllib.request, 'build_opener',
+                               return_value=_Opener(failure)):
+            with self.assertRaises(self.urlerror.HTTPError):
+                account._post(b'body')
+        self.assertEqual('http://127.0.0.1:10808', account.proxy,
+                         '服务端错误不该被当成代理失效而重发一次')
+
+
+class RemoteChartTest(unittest.TestCase):
+    """中继服务器是便利层：命中就用，任何失败都必须安静地退回直连。"""
+
+    def setUp(self):
+        import urllib.error
+        self.urlerror = urllib.error
+        self.chart = {'fumen_id': '12600490', 'fumen_data': '0,MEASURE ,0\r\n'}
+        self.relay_url = 'https://relay.example.test/lab'
+        self.relay_key = 'test-relay-key'
+        relay_settings = mock.patch.dict(ub_lab.os.environ, {
+            'UB_LAB_RELAY_URL': self.relay_url, 'UB_LAB_RELAY_KEY': self.relay_key,
+        })
+        relay_settings.start()
+        self.addCleanup(relay_settings.stop)
+
+    def _relay(self, payload):
+        return mock.patch.object(ub_lab.urllib.request, 'urlopen',
+                                 return_value=_Reply(payload))
+
+    def test_uses_the_relay_when_it_answers(self):
+        payload = json.dumps({'ok': True, 'chart': self.chart}).encode('utf-8')
+        with self._relay(payload) as open_url:
+            self.assertEqual(self.chart, ub_lab.remote_chart('12600490'))
+        request = open_url.call_args[0][0]
+        self.assertEqual(self.relay_url + '/chart/12600490', request.full_url)
+        self.assertEqual(self.relay_key, request.get_header('X-ub-key'))
+        self.assertNotIn('X-ub-key', request.headers)
+
+    def test_disabled_without_https_url_and_key(self):
+        for setting in ({'UB_LAB_RELAY_URL': ''}, {'UB_LAB_RELAY_KEY': ''},
+                        {'UB_LAB_RELAY_URL': 'http://relay.example.test/lab'}):
+            with self.subTest(setting=setting), mock.patch.dict(ub_lab.os.environ, setting):
+                with mock.patch.object(ub_lab.urllib.request, 'urlopen') as open_url:
+                    self.assertIsNone(ub_lab.remote_chart('12600490'))
+                open_url.assert_not_called()
+
+    def test_network_failure_falls_back(self):
+        with mock.patch.object(ub_lab.urllib.request, 'urlopen',
+                               side_effect=self.urlerror.URLError('down')):
+            self.assertIsNone(ub_lab.remote_chart('12600490'))
+
+    def test_refusal_and_garbage_fall_back(self):
+        with self._relay(json.dumps({'ok': False, 'error': 'bad key'}).encode('utf-8')):
+            self.assertIsNone(ub_lab.remote_chart('12600490'))
+        with self._relay(b'not json'):
+            self.assertIsNone(ub_lab.remote_chart('12600490'))
+        with self._relay(json.dumps({'ok': True, 'chart': {'fumen_data': ''}}).encode('utf-8')):
+            self.assertIsNone(ub_lab.remote_chart('12600490'))
+
+    def test_account_wins_over_the_relay(self):
+        """填了自己的账号就该按自己的走，中继只是没填时的默认路径。"""
+        account = ub_lab.Account('token-value', 'device-value')
+        account._ssid, account._expires = 'SSID-1', 1e12
+        mine = dict(self.chart, music_id=7, event_num=1, bar_note_num=1,
+                    fumen_data='0,MEASURE ,0\r\n0,PLAY    ,5\r\n')
+        with mock.patch.object(account, '_post',
+                               return_value=reply('lab.DownloadSeq', mine)):
+            with mock.patch.object(ub_lab, 'remote_chart') as relay:
+                chart = ub_lab.download(account, '12600490')
+        self.assertFalse(relay.called, '有账号时不该去问中继')
+        self.assertEqual(7, chart.music_id)
+
+    def test_unreachable_konami_falls_over_to_the_relay(self):
+        import urllib.error
+        account = ub_lab.Account('token-value', 'device-value')
+        account._ssid, account._expires = 'SSID-1', 1e12
+        payload = json.dumps({'ok': True, 'chart': dict(
+            self.chart, music_id=9, event_num=1, bar_note_num=1)}).encode('utf-8')
+        with mock.patch.object(account, '_post',
+                               side_effect=urllib.error.URLError('blocked')):
+            with self._relay(payload):
+                chart = ub_lab.download(account, '12600490')
+        self.assertEqual(9, chart.music_id)
+
+    def test_konami_refusal_is_not_bypassed_by_the_relay(self):
+        account = ub_lab.Account('token-value', 'device-value')
+        account._ssid, account._expires = 'SSID-1', 1e12
+        with mock.patch.object(account, '_post',
+                               return_value=reply('lab.DownloadSeq', [], 400, 'LAB-112')):
+            with mock.patch.object(ub_lab, 'remote_chart') as relay:
+                with self.assertRaises(RuntimeError) as caught:
+                    ub_lab.download(account, '12600490')
+        self.assertFalse(relay.called)
+        self.assertIn('LAB-112', str(caught.exception))
+
+    def test_builtin_token_does_not_displace_the_relay(self):
+        """发布包里带着内置令牌，它绝不能把中继顶掉——否则中继形同虚设。"""
+        builtin = ub_lab.Account('token-value', 'device-value', builtin=True)
+        payload = json.dumps({'ok': True, 'chart': dict(
+            self.chart, music_id=11, event_num=1, bar_note_num=1)}).encode('utf-8')
+        with mock.patch.object(builtin, 'call') as direct:
+            with self._relay(payload):
+                chart = ub_lab.download(builtin, '12600490')
+        self.assertFalse(direct.called, '内置令牌不该抢在中继前面')
+        self.assertEqual(11, chart.music_id)
+
+    def test_builtin_token_is_the_last_resort(self):
+        import urllib.error
+        builtin = ub_lab.Account('token-value', 'device-value', builtin=True)
+        builtin._ssid, builtin._expires = 'SSID-1', 1e12
+        mine = dict(self.chart, music_id=13, event_num=1, bar_note_num=1)
+        with mock.patch.object(ub_lab, 'remote_chart', return_value=None):
+            with mock.patch.object(builtin, '_post',
+                                   return_value=reply('lab.DownloadSeq', mine)):
+                chart = ub_lab.download(builtin, '12600490')
+        self.assertEqual(13, chart.music_id)
+
+    def test_user_account_file_is_marked_not_builtin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'lab_account.json'
+            path.write_text(json.dumps({'token': 't', 'device_id': 'd'}), encoding='utf-8')
+            account = ub_lab.load_account(path)
+        self.assertFalse(account.builtin)
+
+    def test_no_account_and_no_relay_is_a_clear_error(self):
+        with mock.patch.object(ub_lab, 'remote_chart', return_value=None):
+            with self.assertRaises(RuntimeError) as caught:
+                ub_lab.download(None, '12600490')
+        self.assertIn('中继服务器不可用', str(caught.exception))
+
+    def test_relay_404_is_reported_not_silently_retried(self):
+        import io
+        detail = json.dumps({'ok': False, 'error': '谱面 12600490 已被作者删除'}).encode('utf-8')
+        failure = self.urlerror.HTTPError(self.relay_url + '/chart/12600490', 404,
+                                          'Not Found', {}, io.BytesIO(detail))
+        with mock.patch.object(ub_lab.urllib.request, 'urlopen', side_effect=failure):
+            with self.assertRaises(RuntimeError) as caught:
+                ub_lab.remote_chart('12600490')
+        self.assertIn('已被作者删除', str(caught.exception))
+
+    def test_relay_500_falls_back(self):
+        import io
+        failure = self.urlerror.HTTPError(self.relay_url + '/chart/12600490', 502,
+                                          'Bad Gateway', {}, io.BytesIO(b''))
+        with mock.patch.object(ub_lab.urllib.request, 'urlopen', side_effect=failure):
+            self.assertIsNone(ub_lab.remote_chart('12600490'))
 
 
 if __name__ == '__main__':

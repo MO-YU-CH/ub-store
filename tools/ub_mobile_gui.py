@@ -356,13 +356,8 @@ class MobilePage:
         entry = self._selected()
         if entry is None or not (entry.source or entry.lab_id):
             return
-        account = None
-        if not entry.source:
-            if self.account is None:
-                self._configure_account()
-            account = self.account
-            if account is None:
-                return
+        # 已配置中继时，可以在没有本地账号的情况下下载。
+        account = self.account if not entry.source else None
         self.status('正在下载谱面…')
         cache = self.cache()
 
@@ -376,7 +371,7 @@ class MobilePage:
         def work():
             target = entry
             if not entry.source:
-                chart = account.chart(entry.lab_id)
+                chart = lab.fetch(account, entry.lab_id)
                 playable = lab.entry(chart, Path(cache) / 'lab-src')
                 target = replace(entry, source=playable.source)
             mobile.save_download(target, cache, audio)
@@ -404,6 +399,23 @@ class MobilePage:
         actions = ttk.Frame(form)
         actions.grid(row=4, column=0, columnspan=2, sticky='e', pady=(12, 0))
 
+        def register():
+            """Let the store create its own guest account instead of asking for one."""
+            self.status('正在注册新账号…')
+
+            def done(account):
+                self.account = account
+                try:
+                    lab.save_account(self.account_file, account.token, account.device_id,
+                                     account.proxy)
+                except OSError as exc:
+                    messagebox.showerror('jubeat Lab.', str(exc), parent=dialog)
+                    return
+                dialog.destroy()
+                self.status('已注册新账号 %s' % (account.player_id or ''))
+
+            self.runner.run(lambda: lab.enroll(proxy.get().strip()), done, self._error)
+
         def confirm():
             values = (token.get().strip(), device.get().strip(), proxy.get().strip())
             if not values[0] or not values[1]:
@@ -423,6 +435,7 @@ class MobilePage:
         ttk.Button(actions, text='取消', command=dialog.destroy).pack(side='right')
         ttk.Button(actions, text='保存', style='Accent.TButton',
                    command=confirm).pack(side='right', padx=(0, 8))
+        ttk.Button(actions, text='注册新账号', command=register).pack(side='right', padx=(0, 8))
         dialog.grab_set()
         dialog.wait_window()
 

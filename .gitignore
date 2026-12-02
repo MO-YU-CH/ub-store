@@ -25,6 +25,7 @@ tests/*
 !tests/test_bgm_capacity.py
 !tests/test_lab_api.py
 !tests/test_mobile_preview.py
+!tests/test_seed.py
 _probe/
 _MEI*/
 
@@ -54,6 +55,12 @@ ub_store_data/
 config.json
 credentials.json
 lab_account.json
+tools/assets/ub_seed.dat
+# 全体共用的那份凭据：密钥写死在源码里，仓库公开就等于把 token 一起公开。
+# 它只随构建产物分发，不进版本库。
+tools/assets/ub_shared.dat
+# 自建中继的真实配置：里面是令牌和 api_key，只有 example 能进版本库。
+server/secrets.json
 *.key
 *.pem
 id_ed25519*
