@@ -1421,12 +1421,12 @@ class StoreGUI:
     def refresh_login_state(self):
         c = S.load_credentials()
         if not c:
-            self.login_state.set("未登录（下载需要登录）")
+            self.login_state.set("Malody 未登录")
         elif not S.store_key_of(c):
-            self.login_state.set("已登录 uid=%s，但缺商店凭证：请重新登录"
+            self.login_state.set("Malody 已登录 uid=%s，但缺商店凭证：请重新登录"
                                  % c.get("uid"))
         else:
-            self.login_state.set("已登录 uid=%s（%s）"
+            self.login_state.set("Malody 已登录 uid=%s（%s）"
                                  % (c.get("uid"), c.get("name") or "-"))
 
     def refresh_game_dir(self):
