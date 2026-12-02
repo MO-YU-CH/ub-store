@@ -38,7 +38,7 @@ def from_eve(events, difficulty):
                   for start, panel, end, tail in (mobile.eve_note(t, cmd, v)
                       for t, cmd, v in events if cmd in (charts.CMD_PLAY, charts.CMD_LONG)))
     end = max((t / 300 for t, cmd, _ in events if cmd == charts.CMD_END), default=0)
-    return Timeline(difficulty, notes, max([1, end] + [n.end + .35 for n in notes]))
+    return Timeline(difficulty, notes, max([1, end] + [n.end + markers.PERFECT_SECONDS for n in notes]))
 
 
 def from_malody(chart):
@@ -50,7 +50,8 @@ def from_malody(chart):
         tail = n.end_index if n.end_index is not None else n.index
         notes.append(Note(start, n.index, max(start, end), tail))
     notes.sort(key=lambda n: n.start)
-    return Timeline(chart.version or '谱面', tuple(notes), max([1] + [n.end + .35 for n in notes]))
+    return Timeline(chart.version or '谱面', tuple(notes),
+                    max([1] + [n.end + markers.PERFECT_SECONDS for n in notes]))
 
 
 def load_file(path):
@@ -208,7 +209,6 @@ class _Audio:
 
 class Player:
     LEAD = .65
-    HIT_DURATION = .22
 
     def __init__(self, root, title, playback, colors, game=None, runner=None):
         self.window = tk.Toplevel(root)
@@ -223,8 +223,8 @@ class Player:
         self.chart_index = 0
         self.runner = runner
         self.marker_options = markers.discover(game)
-        self.marker_frames = ()
-        self.marker_photos = ()
+        self.marker_frames = None
+        self.marker_photos = None
         self.marker_size = 0
         self.marker_request = 0
         self.audio = _Audio()
@@ -249,7 +249,7 @@ class Player:
         ttk.Label(marker_bar, text='Marker').pack(side='left')
         marker = ttk.Combobox(marker_bar, state='readonly', width=26,
                               values=['默认圆形'] + [m.label for m in self.marker_options])
-        marker.current(0)
+        marker.current(1 if self.marker_options else 0)
         marker.pack(side='left', padx=8)
         marker.bind('<<ComboboxSelected>>', lambda _: self._change_marker(marker.current(), marker))
         self.marker_status = ttk.Label(marker_bar, style='Dim.TLabel')
@@ -289,6 +289,8 @@ class Player:
         self.window.protocol('WM_DELETE_WINDOW', self._close)
         self.window.bind('<Destroy>', self._destroyed, add=True)
         self._draw()
+        if self.marker_options:
+            self._change_marker(marker.current(), marker)
 
     def _keyboard_play(self, event):
         if isinstance(event.widget, (ttk.Button, ttk.Combobox)):
@@ -311,18 +313,18 @@ class Player:
         def done(frames):
             if request == self.marker_request and self.window.winfo_exists():
                 self.marker_frames = frames
-                self.marker_photos = ()
+                self.marker_photos = None
                 self.marker_status.configure(text='')
                 self._draw()
 
         def fail(_):
             if request == self.marker_request and self.window.winfo_exists():
                 control.current(0)
-                done(())
+                done(None)
                 self.marker_status.configure(text='无法读取游戏 Marker')
 
         if index == 0:
-            done(())
+            done(None)
         elif self.runner:
             self.marker_status.configure(text='正在读取…')
             self.runner.run(lambda: markers.frames(self.marker_options[index - 1]), done, fail)
@@ -412,7 +414,8 @@ class Player:
         self._seeking = False
         self._draw()
         if self.position < self.timeline.duration:
-            self._timer = self.window.after(24, self._update)
+            interval = 16 if self.marker_photos else 24
+            self._timer = self.window.after(interval, self._update)
         else:
             self._pause()
 
@@ -444,21 +447,6 @@ class Player:
                                    base_x + dy * half_width, base_y - dx * half_width,
                                    fill=color, outline=self.c['bg'], width=2)
 
-    def _draw_hit(self, x, y, unit, age):
-        progress = age / self.HIT_DURATION
-        radius = unit * (.34 + .12 * progress)
-        c = self.canvas
-        light = c.winfo_rgb(self.c['warn'])
-        dark = c.winfo_rgb(self.c['bg2'])
-        color = '#%02x%02x%02x' % tuple(
-            round((a * (1 - progress) + b * progress) / 257) for a, b in zip(light, dark))
-        c.create_oval(x - radius, y - radius, x + radius, y + radius,
-                      outline=color, width=max(1, unit * .045 * (1 - progress)))
-        near, far = radius * .74, radius * .96
-        for dx, dy in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
-            c.create_line(x + dx * near, y + dy * near, x + dx * far, y + dy * far,
-                          fill=color, width=max(1, unit * .035 * (1 - progress)), capstyle='round')
-
     def _draw(self):
         c = self.canvas
         c.delete('all')
@@ -469,9 +457,17 @@ class Player:
         marker_size = max(1, int(unit) - 8)
         if self.marker_frames and (marker_size != self.marker_size or not self.marker_photos):
             from PIL import ImageTk
-            self.marker_photos = tuple(ImageTk.PhotoImage(frame.resize((marker_size, marker_size)), master=c)
-                                       for frame in self.marker_frames)
+
+            def photos(frames):
+                return tuple(ImageTk.PhotoImage(frame.resize((marker_size, marker_size)), master=c)
+                             for frame in frames)
+
+            self.marker_photos = markers.Animation(photos(self.marker_frames.approach),
+                                                  photos(self.marker_frames.perfect))
             self.marker_size = marker_size
+        animation = self.marker_photos
+        approach_time = markers.APPROACH_SECONDS if animation else self.LEAD
+        hit_duration = markers.PERFECT_SECONDS if animation else 0.
 
         def center(panel):
             return left + (panel % 4 + .5) * unit, top + (panel // 4 + .5) * unit
@@ -483,36 +479,47 @@ class Player:
                                outline=self.c['border'])
             c.create_text(x, y, text=str(panel + 1), fill=self.c['fg_dim'])
 
-        visible = []
+        approaching = {}
+        holding = set()
         hits = {}
         for note in self.timeline.notes:
             if note.start > self.position + self.LEAD:
                 break
-            if note.end <= self.position - self.HIT_DURATION:
+            if self.position >= note.end + hit_duration:
                 continue
-            x, y = center(note.panel)
-            hit_age = self.position - (note.end if self.position >= note.end else note.start)
-            if 0 <= hit_age < self.HIT_DURATION:
+            elapsed = self.position - note.start
+            remaining = note.end - self.position
+            approach_start = note.start - approach_time
+            if approach_start <= self.position < note.start:
+                approaching.setdefault(note.panel, self.position - approach_start)
+            if elapsed >= 0 and remaining > 0:
+                holding.add(note.panel)
+            hit_time = note.start if remaining > 0 else note.end
+            if hit_time <= self.position < hit_time + hit_duration:
+                hit_age = self.position - hit_time
                 hits[note.panel] = min(hit_age, hits.get(note.panel, hit_age))
-            fill = self.c['accent2'] if self.position >= note.start else self.c['accent']
-            if self.position - note.end <= .075:
-                visible.append((note, x, y, fill))
-            if note.end > note.start and self.position < note.end and note.tail != note.panel:
+            if note.end > note.start and remaining > 0 and note.tail != note.panel:
+                x, y = center(note.panel)
                 tx, ty = center(note.tail)
+                fill = self.c['accent2'] if elapsed >= 0 else self.c['accent']
                 self._draw_hold(x, y, tx, ty, unit, fill)
 
-        for note, x, y, fill in visible:
-            ratio = 1 - max(0., note.start - self.position) / self.LEAD
-            if self.marker_frames and self.marker_photos:
-                frame = min(len(self.marker_photos) - 1, int(ratio * len(self.marker_photos)))
-                c.create_image(x, y, image=self.marker_photos[frame])
+        for panel in holding - approaching.keys() - hits.keys():
+            x, y = center(panel)
+            r = unit * .40
+            c.create_rectangle(x - r, y - r, x + r, y + r, outline=self.c['accent2'], width=2)
+        for panel, elapsed in approaching.items():
+            x, y = center(panel)
+            if animation:
+                frame = int(elapsed / markers.FRAME_SECONDS)
+                c.create_image(x, y, image=animation.approach[frame])
             else:
-                r = unit * (.18 + .23 * ratio)
-                c.create_oval(x - r, y - r, x + r, y + r, outline=fill, width=3,
-                              fill=fill if self.position >= note.start else '')
+                r = unit * (.18 + .23 * elapsed / approach_time)
+                c.create_oval(x - r, y - r, x + r, y + r, outline=self.c['accent'], width=3)
         for panel, age in hits.items():
             x, y = center(panel)
-            self._draw_hit(x, y, unit, age)
+            frame = min(markers.FRAME_COUNT - 1, int(age / markers.FRAME_SECONDS))
+            c.create_image(x, y, image=animation.perfect[frame])
         self._draw_density()
         self.counter.configure(text='%d 键 · %.1f / %.1f 秒' % (
             len(self.timeline.notes), self.position, self.timeline.duration))
