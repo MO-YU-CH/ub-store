@@ -79,8 +79,33 @@ def _build_pe32(text_payload, rdata_payload=b"", image_base=0x10000000, size_ima
     return bytes(buf), text_raw_ptr
 
 
-def _build_full_5site_pe32(first4_patched=False, commu_patched=False):
-    """构造同时包含全部 5 个 ub_patcher 站点的合成 PE32，用于离线测试。"""
+def _make_anytime_snippet(patched=False, status_va=0x1127FC68, count_va=0x1127FC7C,
+                          call1_rel=0x40, call2_rel=0x60):
+    """构造完整的匹配状态门禁代码片段（含 +0x64 处 cmp eax,6 和 +0x69 处两条 call）。"""
+    mid = CP.ANYTIME_NEW_BYTES if patched else CP.ANYTIME_OLD_BYTES
+    head = (
+        b"\xa1" + struct.pack("<I", status_va)        # +0: mov eax, [status_va]
+        + b"\x83\xf8\x05"                             # +5: cmp eax, 5
+        + mid                                         # +8: jne +0x64 / jmp +0x69
+        + b"\x83\x3d" + struct.pack("<I", count_va) + b"\x04"  # +10: cmp [count_va], 4
+        + b"\x7c\x60"                                 # +17: jl +0x60 (-> +115 = 0x73)
+        + b"\x8b\x44\x24\x0c"                         # +19: mov eax, [esp+0xc]
+        + b"\x33\xc9"                                 # +23: xor ecx, ecx
+        + b"\x89\x88\xc4\x00\x00\x00"                 # +25: mov [eax+0xc4], ecx
+    )
+    # head len = 31; pad to offset 10 + 0x64 = 110 (0x6e)
+    pad = b"\x90" * (10 + 0x64 - len(head))
+    tail = (
+        b"\x83\xf8\x06"                               # +0x6e: cmp eax, 6
+        b"\x75\xa0"                                   # +0x71: jne -0x60
+        + b"\xe8" + struct.pack("<i", call1_rel)      # +0x73: call ReadAndSendEmote
+        + b"\xe8" + struct.pack("<i", call2_rel)      # +0x78: call RecvOtherEmotes
+    )
+    return head + pad + tail
+
+
+def _build_full_6site_pe32(first4_patched=False, commu_patched=False, anytime_patched=False):
+    """构造同时包含全部 6 个 ub_patcher 站点的合成 PE32，用于离线测试。"""
     chunks = []
     # Site 1: Skip Tutorial (two parallel jne targeting same address)
     if first4_patched:
@@ -110,12 +135,14 @@ def _build_full_5site_pe32(first4_patched=False, commu_patched=False):
     chunks.append(s4)
     # Site 5: Unlock All Matching Emotes
     chunks.append(_make_commu_snippet(patched=commu_patched, call_rel=0x40))
+    # Site 6: Send Matching Emotes Anytime
+    chunks.append(_make_anytime_snippet(patched=anytime_patched, call1_rel=0x40, call2_rel=0x60))
 
-    body = bytearray(0x600)
+    body = bytearray(0x800)
     pos = 0x20
     for c in chunks:
         body[pos:pos + len(c)] = c
-        pos += 0x80
+        pos += 0x100
     pe, _ = _build_pe32(bytes(body))
     return pe
 
@@ -265,25 +292,75 @@ class TestCommunPatchCore(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class TestMatchingEmoteAnytime(unittest.TestCase):
+    def test_anytime_inspect_patch_revert_roundtrip(self):
+        pe, text_raw = _build_pe32(b"\x90" * 0x40 + _make_anytime_snippet(patched=False))
+        info = CP.inspect_bytes(pe, patch_key=CP.PATCH_ANYTIME_KEY)
+        self.assertEqual(info["state"], "PATCHABLE")
+        self.assertEqual(info["offset"], text_raw + 0x40 + CP.ANYTIME_SITE_OFF)
+        self.assertEqual(info["section"], ".text")
+
+        patched = CP.patch_bytes(pe, patch_key=CP.PATCH_ANYTIME_KEY)
+        self.assertIsNotNone(patched)
+        diffs = [i for i in range(len(pe)) if pe[i] != patched[i]]
+        self.assertEqual(diffs, [info["offset"], info["offset"] + 1])
+        self.assertEqual(patched[info["offset"]:info["offset"] + 2], b"\xeb\x69")
+        self.assertEqual(CP.inspect_bytes(patched, patch_key=CP.PATCH_ANYTIME_KEY)["state"], "PATCHED")
+        self.assertIsNone(CP.patch_bytes(patched, patch_key=CP.PATCH_ANYTIME_KEY))
+
+        reverted = CP.revert_bytes(patched, patch_key=CP.PATCH_ANYTIME_KEY)
+        self.assertEqual(reverted, pe)
+        self.assertIsNone(CP.revert_bytes(reverted, patch_key=CP.PATCH_ANYTIME_KEY))
+
+    def test_anytime_rejects_bad_section_and_bad_target(self):
+        pe_ro, _ = _build_pe32(b"\x90" * 0x100, rdata_payload=_make_anytime_snippet())
+        self.assertEqual(CP.inspect_bytes(pe_ro, patch_key=CP.PATCH_ANYTIME_KEY)["state"], "SEMANTIC_FAIL")
+
+        pe_bad_va, _ = _build_pe32(_make_anytime_snippet(status_va=0x50000000))
+        self.assertEqual(CP.inspect_bytes(pe_bad_va, patch_key=CP.PATCH_ANYTIME_KEY)["state"], "SEMANTIC_FAIL")
+
+        pe_bad_call, _ = _build_pe32(_make_anytime_snippet(call1_rel=0x00100000))
+        self.assertEqual(CP.inspect_bytes(pe_bad_call, patch_key=CP.PATCH_ANYTIME_KEY)["state"], "SEMANTIC_FAIL")
+
+    def test_anytime_file_apply_and_revert(self):
+        tmp = tempfile.mkdtemp(prefix="ub_anytime_")
+        try:
+            pe, _ = _build_pe32(b"\x90" * 0x20 + _make_anytime_snippet())
+            dll = os.path.join(tmp, "jb_org.dll")
+            with open(dll, "wb") as f:
+                f.write(pe)
+            res = CP.apply_patch(dll, patch_key=CP.PATCH_ANYTIME_KEY)
+            self.assertTrue(res["changed"])
+            self.assertTrue(os.path.isfile(res["backup"]))
+            self.assertEqual(CP.inspect_file(dll, patch_key=CP.PATCH_ANYTIME_KEY)["state"], "PATCHED")
+
+            rev = CP.revert_patch(dll, patch_key=CP.PATCH_ANYTIME_KEY)
+            self.assertTrue(rev["changed"])
+            with open(dll, "rb") as f:
+                self.assertEqual(f.read(), pe)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class TestPatcherAndUpdaterIntegration(unittest.TestCase):
-    def test_patcher_5_sites_with_and_without_capstone(self):
-        pe = _build_full_5site_pe32(first4_patched=False, commu_patched=False)
+    def test_patcher_6_sites_with_and_without_capstone(self):
+        pe = _build_full_6site_pe32(False, False, False)
         for disable_md in (False, True):
             saved_md = UP.MD
             try:
                 if disable_md:
                     UP.MD = None
                 res = UP.locate_sites(pe)
-                self.assertEqual(len(res), 5)
-                self.assertEqual([r["state"] for r in res], ["PATCHABLE"] * 5)
+                self.assertEqual(len(res), 6)
+                self.assertEqual([r["state"] for r in res], ["PATCHABLE"] * 6)
             finally:
                 UP.MD = saved_md
 
-    def test_patcher_incremental_when_first4_already_patched(self):
-        """已打过旧 4 个补丁的 DLL，ub_patcher 应增量补上第 5 个表情补丁。"""
+    def test_patcher_incremental_when_first5_already_patched(self):
+        """已打过前 5 个补丁的 DLL，ub_patcher 应增量补上第 6 个全程发送补丁（仅改 2 字节）。"""
         tmp = tempfile.mkdtemp(prefix="ub_inc_")
         try:
-            pe = _build_full_5site_pe32(first4_patched=True, commu_patched=False)
+            pe = _build_full_6site_pe32(first4_patched=True, commu_patched=True, anytime_patched=False)
             src = os.path.join(tmp, "jubeat.dll")
             out = os.path.join(tmp, "jubeat.patched.dll")
             with open(src, "wb") as f:
@@ -293,30 +370,30 @@ class TestPatcherAndUpdaterIntegration(unittest.TestCase):
             with open(out, "rb") as f:
                 after = f.read()
             states = [r["state"] for r in UP.locate_sites(after)]
-            self.assertEqual(states, ["PATCHED"] * 5)
-            # 仅变动 6 字节（第 5 个站点）
+            self.assertEqual(states, ["PATCHED"] * 6)
             diffs = [i for i in range(len(pe)) if pe[i] != after[i]]
-            self.assertEqual(len(diffs), 6)
+            self.assertEqual(len(diffs), 2)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def test_apply_new_dll_patches_all_5_sites(self):
+    def test_apply_new_dll_patches_all_6_sites(self):
         tmp = tempfile.mkdtemp(prefix="ub_newdll_")
         try:
             game = os.path.join(tmp, "contents")
             os.makedirs(game)
             new_dll = os.path.join(tmp, "jubeat.dll.new")
             with open(new_dll, "wb") as f:
-                f.write(_build_full_5site_pe32(False, False))
+                f.write(_build_full_6site_pe32(False, False, False))
             res = UU.apply_new_dll(new_dll, game, target_rel="jb_org.dll", patch=True)
             self.assertIsNone(res["error"])
             self.assertTrue(res["patched"])
             tgt = os.path.join(game, "jb_org.dll")
-            self.assertEqual(CP.inspect_file(tgt)["state"], "PATCHED")
+            self.assertEqual(CP.inspect_file(tgt, patch_key=CP.PATCH_KEY)["state"], "PATCHED")
+            self.assertEqual(CP.inspect_file(tgt, patch_key=CP.PATCH_ANYTIME_KEY)["state"], "PATCHED")
             with open(tgt, "rb") as f:
                 tgt_bytes = f.read()
             self.assertEqual([r["state"] for r in UP.locate_sites(tgt_bytes)],
-                             ["PATCHED"] * 5)
+                             ["PATCHED"] * 6)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -327,11 +404,12 @@ class TestPatcherAndUpdaterIntegration(unittest.TestCase):
     def test_real_jubeat_dll_in_memory_roundtrip(self):
         with open(r"F:\otogame\jubeat\contents\jubeat.dll.bak_orig", "rb") as f:
             raw = f.read()
-        info = CP.inspect_bytes(raw)
-        self.assertEqual(info["state"], "PATCHABLE")
-        patched = CP.patch_bytes(raw)
-        self.assertEqual(CP.inspect_bytes(patched)["state"], "PATCHED")
-        self.assertEqual(CP.revert_bytes(patched), raw)
+        for pkey in CP.PATCH_ORDER:
+            info = CP.inspect_bytes(raw, patch_key=pkey)
+            self.assertEqual(info["state"], "PATCHABLE")
+            patched = CP.patch_bytes(raw, patch_key=pkey)
+            self.assertEqual(CP.inspect_bytes(patched, patch_key=pkey)["state"], "PATCHED")
+            self.assertEqual(CP.revert_bytes(patched, patch_key=pkey), raw)
 
 
 if __name__ == "__main__":

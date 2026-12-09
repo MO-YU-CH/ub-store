@@ -4,16 +4,17 @@ ub_patcher.py  -  jubeat.dll 通用补丁器（反汇编 + 特征码重定位）
 
 为什么需要它
     街机 jubeat 的 jubeat.dll 每次官方更新都会重新编译，硬编码偏移必然失效。
-    本工具用「稳定字节写死 + 易变字节 ?? 通配」的特征码定位 5 个补丁站点，
+    本工具用「稳定字节写死 + 易变字节 ?? 通配」的特征码定位 6 个补丁站点，
     再用反汇编/指令语义校验，只有全部站点「唯一命中且站内字节符合预期」
     才会写出补丁版，避免把补丁打到错误位置。
 
-5 个补丁
+6 个补丁
     1. Skip Tutorial              跳过教程                 0F 85 -> 90 E9       (jne rel32 -> nop;jmp,目标不变)
     2. Select Music Timer Freeze  选曲计时器冻结           75    -> EB          (jne rel8 -> jmp)
     3. Skip Category Select       跳过类别选择             04    -> 07          (push imm32 立即数 0x23840400 -> 0x23840700)
     4. Result Timer Freeze        结算计时器冻结           75    -> EB          (jne rel8 -> jmp)
     5. Unlock All Matching Emotes 登录后自动解锁全部匹配表情 0F 85 0B 00 00 00 -> 90*6 (跳过 entry.type==0 过滤)
+    6. Send Matching Emotes Anytime 匹配全程可发送表情     75 64 -> EB 69       (跳过 vsplay2 状态门禁，直达表情收发入口)
 
 用法
     ub_patcher.py locate --dll <jubeat.dll>              定位全部站点（只读）
@@ -149,6 +150,22 @@ SITES = [
         'patched': '8d 04 49 8b 8d ?? ?? ?? ?? 03 c0 83 7c c1 08 00 '
                    '90 90 90 90 90 90 57 b9 ?? ?? ?? ?? e8 ?? ?? ?? ??',
         'validator': 'unlock_all_commu',
+    },
+    {
+        'key': 'matching_emote_anytime',
+        'name': 'Send Matching Emotes Anytime',
+        'cn': '匹配全程可发送表情',
+        'site_off': 8,
+        'site_len': 2,
+        'old': [0x75, 0x64],
+        'new': [0xEB, 0x69],
+        # mov eax,[status] | cmp eax,5 | jne +0x64 (-> cmp eax,6) | cmp dword [cnt],4 | jl +0x60
+        #   | mov eax,[esp+0xc] | xor ecx,ecx | mov [eax+0xc4],ecx
+        'orig': 'a1 ?? ?? ?? ?? 83 f8 05 75 64 83 3d ?? ?? ?? ?? 04 7c 60 '
+                '8b 44 24 0c 33 c9 89 88 c4 00 00 00',
+        'patched': 'a1 ?? ?? ?? ?? 83 f8 05 eb 69 83 3d ?? ?? ?? ?? 04 7c 60 '
+                   '8b 44 24 0c 33 c9 89 88 c4 00 00 00',
+        'validator': 'matching_emote_anytime',
     },
 ]
 
@@ -402,11 +419,35 @@ def _v_unlock_all_commu(data, site, state):
             and tail[2].mnemonic == 'call')
 
 
+def _v_matching_emote_anytime(data, site, state):
+    """原始：jne +0x64（跳到 cmp eax,6; jne -0x60）；补丁后：jmp +0x69（直达表情收发 call）。"""
+    t_cmp6 = site + 2 + 0x64
+    t_call = site + 2 + 0x69
+    if site < 8 or t_call + 10 > len(data):
+        return False
+    if data[site - 8] != 0xA1 or data[site - 3:site] != b'\x83\xf8\x05':
+        return False
+    if data[t_cmp6:t_cmp6 + 5] != b'\x83\xf8\x06\x75\xa0':
+        return False
+    if data[t_call] != 0xE8 or data[t_call + 5] != 0xE8:
+        return False
+    if MD is None:
+        want = b'\x75\x64' if state == 'PATCHABLE' else b'\xeb\x69'
+        return data[site:site + 2] == want
+    ins = disasm_one(data, site)
+    if ins is None or ins.size != 2:
+        return False
+    if state == 'PATCHABLE':
+        return ins.mnemonic == 'jne' and ins.operands[0].imm == t_cmp6
+    return ins.mnemonic == 'jmp' and ins.operands[0].imm == t_call
+
+
 VALIDATORS = {
     'skip_tutorial': _v_skip_tutorial,
     'jne_rel8': _v_jne_rel8,
     'push_imm': _v_push_imm,
     'unlock_all_commu': _v_unlock_all_commu,
+    'matching_emote_anytime': _v_matching_emote_anytime,
 }
 
 

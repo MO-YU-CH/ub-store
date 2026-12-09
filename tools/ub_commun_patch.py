@@ -1,21 +1,23 @@
 # -*- coding: utf-8 -*-
-"""ub_commun_patch.py - jubeat 登录后自动解锁全部匹配表情补丁（纯标准库，32/64 位通用）
+"""ub_commun_patch.py - jubeat 匹配表情补丁集（纯标准库，32/64 位通用）
 
-逆向依据（已在 20240325 / 20240603 / 20240918 / 20241127 四版官方 jubeat.dll 实测）：
-  * 游戏启动时加载 data/communication_info/communication_info.xml，默认仅 id=1
-    （こんにちは，按键 2/5/9/13）的 type=0，其余 29 个表情均为 type=1。
-  * 玩家刷卡登录 / 续币登录读完 gametop 后，登录初始化函数遍历 id=1..511：
-        lea  eax, [ecx + ecx*2]
-        mov  ecx, dword ptr [ebp + disp32]
-        add  eax, eax
-        cmp  dword ptr [ecx + eax*8 + 8], 0    ; 检查 entry.type == 0
-        jne  +0x0b                             ; 0F 85 0B 00 00 00  <== 补丁站点
-        push edi
-        mov  ecx, <commu_list_va>
-        call <CommuList::Unlock>
-  * 将 jne +0x0b（6 字节）改为 6 个 nop（90 90 90 90 90 90）后，玩家登录后会
-    自动解锁 communication_info.xml 中全部有效表情，并在局末 gameend 时写回存档。
-  * 该补丁模块零第三方依赖，兼容 Python 3.7（32 位 Win7 机台）与 Python 3.14（64 位）。
+包含两项跨版本特征码定位补丁（已在 20240325 / 20240603 / 20240918 / 20241127 四版官方
+jubeat.dll 实测，且对 571KB omnimix 挂载模块均为 0 命中）：
+
+1. unlock_all_commu（登录后自动解锁全部匹配表情）
+   * 登录初始化函数遍历 id=1..511 检查 entry.type==0，默认仅放行 id=1（こんにちは）。
+   * 将 `jne +0x0b`（0F 85 0B 00 00 00）改为 6 个 `nop`（90*6），登录后自动解锁
+     communication_info.xml 中全部有效表情，并在局末 gameend 时写回存档。
+
+2. matching_emote_anytime（匹配全程可发送表情）
+   * 原版 ONLINE_MATCHIHG 主循环仅在 `vsplay2_status == 5 (且人数 < 4)` 或 `== 6` 时
+     才读取按键并发送/播放表情；搜房、重连、局域网等待或 4 人满员瞬间（status=2/3/4
+     或 5/4人）会直接清空按键缓冲导致匹配中段发不出表情。
+   * 将 `0x100D7DEB` 处的 `jne +0x64`（75 64）改为 `jmp +0x69`（EB 69），无条件进入
+     表情收发入口（不触碰任何重定位地址，退场态 0x23867100/0x23868100 仍自动停播，
+     且 vsnet_sync_data 未建联时自带安全返回 -1，联机有人时照常同步）。
+
+本模块零第三方依赖，兼容 Python 3.7（32 位 Win7 机台）与 Python 3.14（64 位）。
 """
 
 import hashlib
@@ -31,7 +33,11 @@ PATCH_KEY = "unlock_all_commu"
 PATCH_NAME = "Unlock All Matching Emotes"
 PATCH_CN = "登录后自动解锁全部匹配表情"
 
-# 33 字节跨版本特征码：唯一命中真实游戏本体（对 571KB omnimix 挂载模块 0 命中）
+PATCH_ANYTIME_KEY = "matching_emote_anytime"
+PATCH_ANYTIME_NAME = "Send Matching Emotes Anytime"
+PATCH_ANYTIME_CN = "匹配全程可发送表情"
+
+# 1) 登录后自动解锁全部匹配表情（33 字节跨版本特征码）
 PATTERN_ORIG = (
     "8d 04 49 8b 8d ?? ?? ?? ?? 03 c0 83 7c c1 08 00 "
     "0f 85 0b 00 00 00 "
@@ -47,10 +53,65 @@ SITE_LEN = 6
 OLD_BYTES = bytes([0x0F, 0x85, 0x0B, 0x00, 0x00, 0x00])
 NEW_BYTES = bytes([0x90, 0x90, 0x90, 0x90, 0x90, 0x90])
 
+# 2) 匹配全程可发送表情（31 字节跨版本特征码，站点仅 2 字节且零重定位重叠）
+ANYTIME_PATTERN_ORIG = (
+    "a1 ?? ?? ?? ?? 83 f8 05 75 64 "
+    "83 3d ?? ?? ?? ?? 04 7c 60 "
+    "8b 44 24 0c 33 c9 89 88 c4 00 00 00"
+)
+ANYTIME_PATTERN_PATCHED = (
+    "a1 ?? ?? ?? ?? 83 f8 05 eb 69 "
+    "83 3d ?? ?? ?? ?? 04 7c 60 "
+    "8b 44 24 0c 33 c9 89 88 c4 00 00 00"
+)
+ANYTIME_SITE_OFF = 8
+ANYTIME_SITE_LEN = 2
+ANYTIME_OLD_BYTES = bytes([0x75, 0x64])
+ANYTIME_NEW_BYTES = bytes([0xEB, 0x69])
+
+PATCH_SPECS = {
+    PATCH_KEY: {
+        "key": PATCH_KEY,
+        "name": PATCH_NAME,
+        "cn": PATCH_CN,
+        "pattern_orig": PATTERN_ORIG,
+        "pattern_patched": PATTERN_PATCHED,
+        "site_off": SITE_OFF,
+        "site_len": SITE_LEN,
+        "old_bytes": OLD_BYTES,
+        "new_bytes": NEW_BYTES,
+        "patched_desc": "已打补丁（登录后自动解锁全部匹配表情）",
+        "patchable_desc": "可打补丁（当前仅默认解锁 type=0 表情）",
+        "not_found_desc": "未找到登录表情解锁站点（可能是 omnimix 挂载模块或非支持版本）",
+    },
+    PATCH_ANYTIME_KEY: {
+        "key": PATCH_ANYTIME_KEY,
+        "name": PATCH_ANYTIME_NAME,
+        "cn": PATCH_ANYTIME_CN,
+        "pattern_orig": ANYTIME_PATTERN_ORIG,
+        "pattern_patched": ANYTIME_PATTERN_PATCHED,
+        "site_off": ANYTIME_SITE_OFF,
+        "site_len": ANYTIME_SITE_LEN,
+        "old_bytes": ANYTIME_OLD_BYTES,
+        "new_bytes": ANYTIME_NEW_BYTES,
+        "patched_desc": "已打补丁（匹配界面全程可随时发送表情）",
+        "patchable_desc": "可打补丁（当前受联机状态限制，搜房/重连中段无法发表情）",
+        "not_found_desc": "未找到匹配表情状态门禁站点（可能是 omnimix 挂载模块或非支持版本）",
+    },
+}
+
+PATCH_ORDER = (PATCH_KEY, PATCH_ANYTIME_KEY)
+
 # 按优先级探测真实游戏本体 DLL（omnimix 实机用 jb_org.dll，本机/常规用 jubeat.dll）
 ENGINE_CANDIDATES = ("jb_org.dll", "jubeat.dll", "modules/jubeat.dll")
 
 _IMAGE_SCN_MEM_EXECUTE = 0x20000000
+
+
+def _get_spec(patch_key):
+    if patch_key not in PATCH_SPECS:
+        raise ValueError("未知补丁键：%s" % patch_key)
+    return PATCH_SPECS[patch_key]
 
 
 def fmt_hex(raw):
@@ -190,14 +251,8 @@ def _va_in_exec_section(pe_info, va):
     return False
 
 
-def _verify_semantics(data, pe_info, match_start, state):
-    """纯 Python 语义核验（无需 capstone）：
-      1) 命中区间完整落在可执行代码节内
-      2) 站点紧跟在 `cmp dword ptr [ecx + eax*8 + 8], 0` 之后
-      3) 原始态为 `jne +0x0b`，跳过恰好 11 字节（push edi + mov ecx,imm32 + call rel32）
-      4) 补丁态为 6 字节 `nop`
-      5) `mov ecx, imm32` 指向映像虚拟地址空间内，`call rel32` 目标落在可执行节内
-    """
+def _verify_unlock_semantics(data, pe_info, match_start, state):
+    """纯 Python 语义核验（unlock_all_commu，无需 capstone）。"""
     site = match_start + SITE_OFF
     site_va, sec = _off_to_va(pe_info, site)
     if site_va is None or sec is None:
@@ -207,7 +262,6 @@ def _verify_semantics(data, pe_info, match_start, state):
     if site + SITE_LEN > sec["raw_ptr"] + sec["raw_size"]:
         return False, "补丁站点跨越节区边界"
 
-    # 前驱必须是 cmp dword ptr [ecx + eax*8 + 8], 0
     if data[match_start + 11:match_start + 16] != b"\x83\x7c\xc1\x08\x00":
         return False, "前驱比较指令不匹配"
 
@@ -224,7 +278,6 @@ def _verify_semantics(data, pe_info, match_start, state):
     else:
         return False, "未知状态"
 
-    # 紧随站点后 11 字节必须是 push edi (1B) + mov ecx, imm32 (5B) + call rel32 (5B)
     after = site + SITE_LEN
     if data[after] != 0x57 or data[after + 1] != 0xB9 or data[after + 6] != 0xE8:
         return False, "后继解锁调用指令序列不匹配"
@@ -249,13 +302,88 @@ def _verify_semantics(data, pe_info, match_start, state):
     }
 
 
-def inspect_bytes(data):
+def _verify_anytime_semantics(data, pe_info, match_start, state):
+    """纯 Python 语义核验（matching_emote_anytime，无需 capstone）：
+      1) 命中区间与两个跳转目标均完整落在可执行代码节内
+      2) 前驱为 `mov eax,[status_va]; cmp eax,5`
+      3) 原始态为 `jne +0x64`（跳至 `cmp eax,6; jne -0x60`）；补丁态为 `jmp +0x69`
+      4) `site + 2 + 0x69` 处必须紧跟两条 `call rel32`（读按键发表情 + 收表情），
+         且两个调用目标均落在可执行代码节内
+      5) 两个状态变量地址（`status_va` 与 `valid_count_va`）均落在映像范围内
+    """
+    site = match_start + ANYTIME_SITE_OFF
+    site_va, sec = _off_to_va(pe_info, site)
+    if site_va is None or sec is None:
+        return False, "补丁偏移不在任何 PE 节区内"
+    if not (sec["chars"] & _IMAGE_SCN_MEM_EXECUTE):
+        return False, "补丁偏移不在可执行代码节内（节=%s）" % sec["name"]
+    t_cmp6 = site + 2 + 0x64
+    t_call = site + 2 + 0x69
+    sec_end = sec["raw_ptr"] + sec["raw_size"]
+    if t_call + 10 > sec_end or t_call + 10 > len(data):
+        return False, "跳转目标越出可执行节区边界"
+
+    if data[match_start] != 0xA1 or data[match_start + 5:match_start + 8] != b"\x83\xf8\x05":
+        return False, "前驱状态读取与 cmp eax,5 指令不匹配"
+
+    site_bytes = data[site:site + ANYTIME_SITE_LEN]
+    if state == "PATCHABLE":
+        if site_bytes != ANYTIME_OLD_BYTES:
+            return False, "原始站点字节不符"
+    elif state == "PATCHED":
+        if site_bytes != ANYTIME_NEW_BYTES:
+            return False, "补丁后站点字节不符"
+    else:
+        return False, "未知状态"
+
+    # 校验 cmp eax,6 ; jne -0x60 与两条连续 call
+    if data[t_cmp6:t_cmp6 + 5] != b"\x83\xf8\x06\x75\xa0":
+        return False, "目标 0x%X 处缺少 cmp eax,6 / jne 分支" % t_cmp6
+    if data[t_call] != 0xE8 or data[t_call + 5] != 0xE8:
+        return False, "目标 0x%X 处缺少连续两条表情处理 call 指令" % t_call
+
+    img_lo = pe_info["image_base"]
+    img_hi = img_lo + pe_info["size_image"]
+    status_va = _u32(data, match_start + 1)
+    count_va = _u32(data, match_start + 12)
+    if not (img_lo <= status_va < img_hi):
+        return False, "vsplay2 状态地址 0x%08X 超出映像范围" % status_va
+    if not (img_lo <= count_va < img_hi):
+        return False, "有效人数地址 0x%08X 超出映像范围" % count_va
+
+    call1_va = site_va + 2 + 0x69
+    call1_tgt = (call1_va + 5 + _i32(data, t_call + 1)) & 0xFFFFFFFF
+    call2_va = call1_va + 5
+    call2_tgt = (call2_va + 5 + _i32(data, t_call + 6)) & 0xFFFFFFFF
+    if not _va_in_exec_section(pe_info, call1_tgt):
+        return False, "发表情函数调用目标 0x%08X 不在可执行节内" % call1_tgt
+    if not _va_in_exec_section(pe_info, call2_tgt):
+        return False, "收表情函数调用目标 0x%08X 不在可执行节内" % call2_tgt
+
+    return True, {
+        "site_va": site_va,
+        "status_va": status_va,
+        "count_va": count_va,
+        "send_fn_va": call1_tgt,
+        "recv_fn_va": call2_tgt,
+        "section": sec["name"],
+    }
+
+
+_SEMANTIC_VERIFIERS = {
+    PATCH_KEY: _verify_unlock_semantics,
+    PATCH_ANYTIME_KEY: _verify_anytime_semantics,
+}
+
+
+def inspect_bytes(data, patch_key=PATCH_KEY):
     """只读检测内存中的 DLL 字节，返回完整诊断字典。"""
+    spec = _get_spec(patch_key)
     pe_info, pe_problems = parse_pe32(data)
     res = {
-        "key": PATCH_KEY,
-        "name": PATCH_NAME,
-        "cn": PATCH_CN,
+        "key": spec["key"],
+        "name": spec["name"],
+        "cn": spec["cn"],
         "state": "INVALID_PE" if pe_problems else "NOT_FOUND",
         "offset": None,
         "match_start": None,
@@ -274,8 +402,8 @@ def inspect_bytes(data):
         res["detail"] = "；".join(pe_problems)
         return res
 
-    ho = search_pattern(data, PATTERN_ORIG)
-    hn = search_pattern(data, PATTERN_PATCHED)
+    ho = search_pattern(data, spec["pattern_orig"])
+    hn = search_pattern(data, spec["pattern_patched"])
     res["orig_hits"] = ho
     res["patched_hits"] = hn
 
@@ -287,95 +415,109 @@ def inspect_bytes(data):
         mstart = hn[0]
     elif len(ho) == 0 and len(hn) == 0:
         res["state"] = "NOT_FOUND"
-        res["detail"] = "未找到登录表情解锁站点（可能是 omnimix 挂载模块或非支持版本）"
+        res["detail"] = spec["not_found_desc"]
         return res
     else:
         res["state"] = "AMBIGUOUS"
         res["detail"] = "站点命中不唯一（原始 %d 处 / 已补丁 %d 处）" % (len(ho), len(hn))
         return res
 
-    ok, sem = _verify_semantics(data, pe_info, mstart, state)
+    ok, sem = _SEMANTIC_VERIFIERS[patch_key](data, pe_info, mstart, state)
     res["match_start"] = mstart
-    res["offset"] = mstart + SITE_OFF
+    res["offset"] = mstart + spec["site_off"]
     if not ok:
         res["state"] = "SEMANTIC_FAIL"
         res["detail"] = "语义校验未通过：%s" % sem
         return res
 
     res["state"] = state
-    res["site_va"] = sem["site_va"]
-    res["commu_list_va"] = sem["commu_list_va"]
-    res["unlock_fn_va"] = sem["unlock_fn_va"]
-    res["section"] = sem["section"]
-    res["detail"] = (
-        "已打补丁（登录后自动解锁全部匹配表情）" if state == "PATCHED"
-        else "可打补丁（当前仅默认解锁 type=0 表情）"
-    )
+    res.update(sem)
+    res["detail"] = spec["patched_desc"] if state == "PATCHED" else spec["patchable_desc"]
     return res
 
 
-def inspect_file(dll_path):
+def inspect_file(dll_path, patch_key=PATCH_KEY):
     """只读检测磁盘上的单个 DLL 文件。"""
+    spec = _get_spec(patch_key)
     if not dll_path or not os.path.isfile(dll_path):
         return {
-            "key": PATCH_KEY,
-            "name": PATCH_NAME,
-            "cn": PATCH_CN,
+            "key": spec["key"],
+            "name": spec["name"],
+            "cn": spec["cn"],
             "path": dll_path,
             "state": "MISSING",
             "detail": "文件不存在：%s" % dll_path,
         }
     with open(dll_path, "rb") as f:
         data = f.read()
-    info = inspect_bytes(data)
+    info = inspect_bytes(data, patch_key=patch_key)
     info["path"] = os.path.abspath(dll_path)
     return info
 
 
-def patch_bytes(data):
-    """对内存字节打补丁。若已是补丁版返回 None；校验不通过抛出 ValueError。"""
-    info = inspect_bytes(data)
+def inspect_all(dll_path):
+    """单次读盘返回本模块全部补丁项的诊断字典 {patch_key: info}。"""
+    if not dll_path or not os.path.isfile(dll_path):
+        return {k: inspect_file(dll_path, patch_key=k) for k in PATCH_ORDER}
+    with open(dll_path, "rb") as f:
+        data = f.read()
+    ap = os.path.abspath(dll_path)
+    out = {}
+    for k in PATCH_ORDER:
+        info = inspect_bytes(data, patch_key=k)
+        info["path"] = ap
+        out[k] = info
+    return out
+
+
+def patch_bytes(data, patch_key=PATCH_KEY):
+    """对内存字节打指定补丁。若已是补丁版返回 None；校验不通过抛出 ValueError。"""
+    spec = _get_spec(patch_key)
+    info = inspect_bytes(data, patch_key=patch_key)
     if info["state"] == "PATCHED":
         return None
     if info["state"] != "PATCHABLE":
         raise ValueError("无法打补丁（%s）：%s" % (info["state"], info["detail"]))
 
     off = info["offset"]
+    slen = spec["site_len"]
     out = bytearray(data)
-    out[off:off + SITE_LEN] = NEW_BYTES
+    out[off:off + slen] = spec["new_bytes"]
 
     # 零旁改核对
     diffs = [i for i in range(len(data)) if data[i] != out[i]]
-    expect = list(range(off, off + SITE_LEN))
+    expect = list(range(off, off + slen))
     if diffs != expect:
         raise RuntimeError("补丁字节核对异常（变动 %d 处，期望 %d 处）" % (len(diffs), len(expect)))
 
     result = bytes(out)
-    recheck = inspect_bytes(result)
+    recheck = inspect_bytes(result, patch_key=patch_key)
     if recheck["state"] != "PATCHED":
         raise RuntimeError("补丁后自检失败：%s" % recheck["state"])
     return result
 
 
-def revert_bytes(data):
+def revert_bytes(data, patch_key=PATCH_KEY):
     """还原已打补丁的内存字节。若本来就是原始态返回 None；校验不通过抛出 ValueError。"""
-    info = inspect_bytes(data)
+    spec = _get_spec(patch_key)
+    info = inspect_bytes(data, patch_key=patch_key)
     if info["state"] == "PATCHABLE":
         return None
     if info["state"] != "PATCHED":
         raise ValueError("无法还原补丁（%s）：%s" % (info["state"], info["detail"]))
 
     off = info["offset"]
+    slen = spec["site_len"]
     out = bytearray(data)
-    out[off:off + SITE_LEN] = OLD_BYTES
+    out[off:off + slen] = spec["old_bytes"]
 
     diffs = [i for i in range(len(data)) if data[i] != out[i]]
-    expect = list(range(off, off + SITE_LEN))
+    expect = list(range(off, off + slen))
     if diffs != expect:
         raise RuntimeError("还原字节核对异常（变动 %d 处，期望 %d 处）" % (len(diffs), len(expect)))
 
     result = bytes(out)
-    recheck = inspect_bytes(result)
+    recheck = inspect_bytes(result, patch_key=patch_key)
     if recheck["state"] != "PATCHABLE":
         raise RuntimeError("还原后自检失败：%s" % recheck["state"])
     return result
@@ -415,15 +557,17 @@ def _backup_file(dll_path, backup_root=None):
     return bak
 
 
-def apply_patch(dll_path, backup_root=None):
-    """给指定游戏本体 DLL 打上「登录后解锁全部匹配表情」补丁（写入前自动备份）。"""
+def apply_patch(dll_path, backup_root=None, patch_key=PATCH_KEY):
+    """给指定游戏本体 DLL 打上指定补丁（写入前自动备份）。"""
+    _get_spec(patch_key)
     if not dll_path or not os.path.isfile(dll_path):
         raise FileNotFoundError("找不到游戏 DLL：%s" % dll_path)
     with open(dll_path, "rb") as f:
         orig = f.read()
-    before = inspect_bytes(orig)
+    before = inspect_bytes(orig, patch_key=patch_key)
     if before["state"] == "PATCHED":
         return {
+            "key": patch_key,
             "path": os.path.abspath(dll_path),
             "changed": False,
             "already": True,
@@ -431,13 +575,14 @@ def apply_patch(dll_path, backup_root=None):
             "before": before,
             "after": before,
         }
-    patched = patch_bytes(orig)
+    patched = patch_bytes(orig, patch_key=patch_key)
     backup = _backup_file(dll_path, backup_root=backup_root)
     _atomic_write_bytes(dll_path, patched)
-    after = inspect_file(dll_path)
+    after = inspect_file(dll_path, patch_key=patch_key)
     if after["state"] != "PATCHED":
         raise RuntimeError("写入后复检未通过：%s" % after["state"])
     return {
+        "key": patch_key,
         "path": os.path.abspath(dll_path),
         "changed": True,
         "already": False,
@@ -447,15 +592,17 @@ def apply_patch(dll_path, backup_root=None):
     }
 
 
-def revert_patch(dll_path, backup_root=None):
-    """还原指定游戏本体 DLL 上的「登录后解锁全部匹配表情」补丁（写入前自动备份）。"""
+def revert_patch(dll_path, backup_root=None, patch_key=PATCH_KEY):
+    """还原指定游戏本体 DLL 上的指定补丁（写入前自动备份）。"""
+    _get_spec(patch_key)
     if not dll_path or not os.path.isfile(dll_path):
         raise FileNotFoundError("找不到游戏 DLL：%s" % dll_path)
     with open(dll_path, "rb") as f:
         orig = f.read()
-    before = inspect_bytes(orig)
+    before = inspect_bytes(orig, patch_key=patch_key)
     if before["state"] == "PATCHABLE":
         return {
+            "key": patch_key,
             "path": os.path.abspath(dll_path),
             "changed": False,
             "already": True,
@@ -463,13 +610,14 @@ def revert_patch(dll_path, backup_root=None):
             "before": before,
             "after": before,
         }
-    reverted = revert_bytes(orig)
+    reverted = revert_bytes(orig, patch_key=patch_key)
     backup = _backup_file(dll_path, backup_root=backup_root)
     _atomic_write_bytes(dll_path, reverted)
-    after = inspect_file(dll_path)
+    after = inspect_file(dll_path, patch_key=patch_key)
     if after["state"] != "PATCHABLE":
         raise RuntimeError("还原后复检未通过：%s" % after["state"])
     return {
+        "key": patch_key,
         "path": os.path.abspath(dll_path),
         "changed": True,
         "already": False,
@@ -487,7 +635,8 @@ def find_engine_dll(game_dir):
         "found": bool,
         "path": str | None,
         "rel": str | None,
-        "info": inspect_file() 结果 | None,
+        "info": inspect_file(..., unlock_all_commu) 结果 | None,
+        "patches": {patch_key: info, ...} | None,
         "checked": [{"rel", "path", "state", "size", "detail"}, ...],
       }
     """
@@ -498,13 +647,16 @@ def find_engine_dll(game_dir):
             "path": None,
             "rel": None,
             "info": None,
+            "patches": None,
             "checked": checked,
         }
     for rel in ENGINE_CANDIDATES:
         full = os.path.join(game_dir, rel.replace("/", os.sep))
         if not os.path.isfile(full):
             continue
-        info = inspect_file(full)
+        patches = inspect_all(full)
+        info = patches[PATCH_KEY]
+        any_valid = any(p["state"] in ("PATCHABLE", "PATCHED") for p in patches.values())
         checked.append({
             "rel": rel,
             "path": os.path.abspath(full),
@@ -512,12 +664,13 @@ def find_engine_dll(game_dir):
             "size": info.get("size", 0),
             "detail": info.get("detail", ""),
         })
-        if info["state"] in ("PATCHABLE", "PATCHED"):
+        if any_valid:
             return {
                 "found": True,
                 "path": os.path.abspath(full),
                 "rel": rel,
                 "info": info,
+                "patches": patches,
                 "checked": checked,
             }
     return {
@@ -525,6 +678,7 @@ def find_engine_dll(game_dir):
         "path": None,
         "rel": None,
         "info": None,
+        "patches": None,
         "checked": checked,
     }
 
