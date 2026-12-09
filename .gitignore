@@ -23,6 +23,7 @@ shots/
 tests/*
 !tests/test_atlas_capacity.py
 !tests/test_bgm_capacity.py
+!tests/test_commun_patch.py
 !tests/test_lab_api.py
 !tests/test_lab_public.py
 !tests/test_mobile_preview.py

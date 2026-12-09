@@ -964,7 +964,8 @@ def apply_new_dll(dll_new, game_dir, target_rel='jb_org.dll',
     步骤：
       1. 备份现有目标（若存在）
       2. 把 dll_new 复制成 <game>/<target_rel>
-      3. 用 ub_patcher 定位 4 个站点并打补丁（只有全部唯一命中才写出）
+      3. 用 ub_patcher 定位全部补丁站点（含跳过教程、计时器冻结、登录后解锁全部匹配表情）并打补丁
+         （只有全部唯一命中才写出）
 
     ⚠️ 只做"复制 + 打补丁"，**绝不碰 `contents/jubeat.dll`**（挂载模块）。
     返回 {target, backup, patched, sites, error}

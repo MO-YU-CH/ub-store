@@ -4,36 +4,45 @@ ub_patcher.py  -  jubeat.dll 通用补丁器（反汇编 + 特征码重定位）
 
 为什么需要它
     街机 jubeat 的 jubeat.dll 每次官方更新都会重新编译，硬编码偏移必然失效。
-    本工具用「稳定字节写死 + 易变字节 ?? 通配」的特征码定位 4 个补丁站点，
-    再用 capstone 反汇编做语义校验，只有 4 个站点全部「唯一命中且站内字节符合预期」
+    本工具用「稳定字节写死 + 易变字节 ?? 通配」的特征码定位 5 个补丁站点，
+    再用反汇编/指令语义校验，只有全部站点「唯一命中且站内字节符合预期」
     才会写出补丁版，避免把补丁打到错误位置。
 
-4 个补丁
-    1. Skip Tutorial            跳过教程          0F 85 -> 90 E9   (jne rel32 -> nop;jmp,目标不变)
-    2. Select Music Timer Freeze 选曲计时器冻结    75    -> EB      (jne rel8 -> jmp)
-    3. Skip Category Select      跳过类别选择      04    -> 07      (push imm32 立即数 0x23840400 -> 0x23840700)
-    4. Result Timer Freeze       结算计时器冻结    75    -> EB      (jne rel8 -> jmp)
+5 个补丁
+    1. Skip Tutorial              跳过教程                 0F 85 -> 90 E9       (jne rel32 -> nop;jmp,目标不变)
+    2. Select Music Timer Freeze  选曲计时器冻结           75    -> EB          (jne rel8 -> jmp)
+    3. Skip Category Select       跳过类别选择             04    -> 07          (push imm32 立即数 0x23840400 -> 0x23840700)
+    4. Result Timer Freeze        结算计时器冻结           75    -> EB          (jne rel8 -> jmp)
+    5. Unlock All Matching Emotes 登录后自动解锁全部匹配表情 0F 85 0B 00 00 00 -> 90*6 (跳过 entry.type==0 过滤)
 
 用法
-    ub_patcher.py locate --dll <jubeat.dll>              定位 4 个站点（只读）
+    ub_patcher.py locate --dll <jubeat.dll>              定位全部站点（只读）
     ub_patcher.py patch  --dll <jubeat.dll> [--out <f>]  打补丁（默认 <dll>.patched）
     ub_patcher.py <jubeat.dll>                           拖放 DLL 上去 = locate
 
 退出码
-    locate: 0 = 4 个站点全部定位成功（可打补丁或已是补丁版）；1 = 有站点未命中/歧义
-    patch : 0 = 已写出补丁文件；1 = 拒绝写出（站点不全/字节不符/已是补丁版）；2 = 文件错误
+    locate: 0 = 全部站点定位成功（可打补丁或已是补丁版）；1 = 有站点未命中/歧义
+    patch : 0 = 已写出补丁文件；1 = 拒绝写出（站点不全/字节不符/全部已是补丁版）；2 = 文件错误
 """
 
 import ctypes
 import hashlib
 import os
+import struct
 import sys
 
 try:
     import capstone
+    MD = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+    MD.detail = True
 except ImportError:
-    sys.stderr.write('缺少 capstone 模块，请先安装：<PY_HOME>/python.exe -m pip install capstone\n')
-    raise
+    capstone = None
+    MD = None
+
+
+def _hex_bytes(raw):
+    """Python 3.7 兼容的空格分隔十六进制格式化。"""
+    return ' '.join('%02x' % b for b in raw)
 
 
 # ---------------------------------------------------------------- 控制台编码
@@ -125,10 +134,23 @@ SITES = [
         'patched': '85 f6 0f 95 c0 83 3d ?? ?? ?? ?? 00 eb 09 33 c9 e8',
         'validator': 'jne_rel8',
     },
+    {
+        'key': 'unlock_all_commu',
+        'name': 'Unlock All Matching Emotes',
+        'cn': '登录后自动解锁全部匹配表情',
+        'site_off': 16,
+        'site_len': 6,
+        'old': [0x0F, 0x85, 0x0B, 0x00, 0x00, 0x00],
+        'new': [0x90, 0x90, 0x90, 0x90, 0x90, 0x90],
+        # lea eax,[ecx+ecx*2] | mov ecx,[ebp+disp32] | add eax,eax
+        #   | cmp dword [ecx+eax*8+8],0 | jne +0x0b | push edi | mov ecx,imm32 | call rel32
+        'orig': '8d 04 49 8b 8d ?? ?? ?? ?? 03 c0 83 7c c1 08 00 '
+                '0f 85 0b 00 00 00 57 b9 ?? ?? ?? ?? e8 ?? ?? ?? ??',
+        'patched': '8d 04 49 8b 8d ?? ?? ?? ?? 03 c0 83 7c c1 08 00 '
+                   '90 90 90 90 90 90 57 b9 ?? ?? ?? ?? e8 ?? ?? ?? ??',
+        'validator': 'unlock_all_commu',
+    },
 ]
-
-MD = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
-MD.detail = True
 
 
 # ---------------------------------------------------------------- 基础工具
@@ -161,11 +183,15 @@ def search(data, pattern):
 
 
 def disasm_one(data, addr):
+    if MD is None:
+        return None
     return next(iter(MD.disasm(bytes(data[addr:addr + 16]), addr)), None)
 
 
 def disasm_from(data, start, end):
     """从 start（已对齐的指令边界）线性反汇编到 end 之前。"""
+    if MD is None:
+        return []
     return list(MD.disasm(bytes(data[start:end]), start))
 
 
@@ -202,7 +228,7 @@ def verify_pe_integrity(data, site_offsets):
     if n < 0x40:
         return ['文件过小（%d B < 0x40），不可能是 PE 文件' % n]
     if data[0:2] != b'MZ':
-        return ['缺少 MZ 头（前 2 字节为 %s），不是 PE 文件' % data[0:2].hex(' ')]
+        return ['缺少 MZ 头（前 2 字节为 %s），不是 PE 文件' % _hex_bytes(data[0:2])]
     e_lfanew = _u32(data, 0x3C)
     if e_lfanew < 0x40 or e_lfanew + 0x18 > n:
         return ['e_lfanew=0x%X 越界（文件 %d B），DOS 头不可信' % (e_lfanew, n)]
@@ -277,6 +303,25 @@ def _v_skip_tutorial(data, site, state):
     原始：test al,al ; jne rel32        （站点 = jne）
     补丁后：test al,al ; nop ; jmp rel32（站点 = nop，跳转目标必须与原来一致）
     """
+    if MD is None:
+        if site + 20 > len(data):
+            return False
+        if state == 'PATCHABLE':
+            if data[site:site + 2] != b'\x0f\x85':
+                return False
+        else:
+            if data[site:site + 2] != b'\x90\xe9':
+                return False
+        rel1 = struct.unpack_from('<i', data, site + 2)[0]
+        tgt1 = site + 6 + rel1
+        # 后接 call [abs](6B) + test al,al(2B) + jne rel32(6B)
+        if data[site + 6:site + 8] != b'\xff\x15':
+            return False
+        if data[site + 12:site + 16] != b'\x84\xc0\x0f\x85':
+            return False
+        rel2 = struct.unpack_from('<i', data, site + 16)[0]
+        tgt2 = site + 20 + rel2
+        return tgt1 == tgt2
     insns = list(MD.disasm(bytes(data[site:site + 24]), site))
     if not insns:
         return False
@@ -299,6 +344,10 @@ def _v_skip_tutorial(data, site, state):
 
 def _v_jne_rel8(data, site, state):
     """原始：jne rel8（2 字节）；补丁后：jmp rel8（2 字节）。"""
+    if MD is None:
+        if site + 2 > len(data):
+            return False
+        return data[site] == (0x75 if state == 'PATCHABLE' else 0xEB)
     ins = disasm_one(data, site)
     if ins is None or ins.size != 2:
         return False
@@ -307,20 +356,57 @@ def _v_jne_rel8(data, site, state):
 
 def _v_push_imm(data, site, state):
     """站点是 push imm32 立即数的第 2 字节（imm = 0x2384_04xx / 07xx），指令从站点前 2 字节开始。"""
-    if site < 2 or data[site - 2] != 0x68:
+    if site < 2 or site + 3 > len(data) or data[site - 2] != 0x68:
         return False
-    ins = disasm_one(data, site - 2)
-    if ins is None or ins.mnemonic != 'push' or ins.size != 5:
-        return False
-    imm = ins.operands[0].imm
+    if MD is None:
+        imm = struct.unpack_from('<I', data, site - 1)[0]
+    else:
+        ins = disasm_one(data, site - 2)
+        if ins is None or ins.mnemonic != 'push' or ins.size != 5:
+            return False
+        imm = ins.operands[0].imm
     want_lo = 0x04 if state == 'PATCHABLE' else 0x07
     return (imm >> 16) & 0xFFFF == 0x2384 and (imm >> 8) & 0xFF == want_lo and (imm & 0xFF) == 0x00
+
+
+def _v_unlock_all_commu(data, site, state):
+    """原始：jne +0x0b（6B）紧接 push edi; mov ecx,imm32; call rel32；补丁后：6 个 nop。"""
+    if site < 5 or site + 17 > len(data):
+        return False
+    if data[site - 5:site] != b'\x83\x7c\xc1\x08\x00':
+        return False
+    if data[site + 6] != 0x57 or data[site + 7] != 0xB9 or data[site + 12] != 0xE8:
+        return False
+    if MD is None:
+        if state == 'PATCHABLE':
+            return data[site:site + 6] == b'\x0f\x85\x0b\x00\x00\x00'
+        return data[site:site + 6] == b'\x90\x90\x90\x90\x90\x90'
+    insns = list(MD.disasm(bytes(data[site:site + 17]), site))
+    if not insns:
+        return False
+    if state == 'PATCHABLE':
+        if not (insns[0].mnemonic == 'jne' and insns[0].size == 6
+                and insns[0].operands[0].imm == site + 17):
+            return False
+        tail = insns[1:4]
+    else:
+        if len(insns) < 9:
+            return False
+        if not all(ins.mnemonic == 'nop' and ins.size == 1 for ins in insns[:6]):
+            return False
+        tail = insns[6:9]
+    if len(tail) < 3:
+        return False
+    return (tail[0].mnemonic == 'push' and tail[0].op_str == 'edi'
+            and tail[1].mnemonic == 'mov' and tail[1].op_str.startswith('ecx,')
+            and tail[2].mnemonic == 'call')
 
 
 VALIDATORS = {
     'skip_tutorial': _v_skip_tutorial,
     'jne_rel8': _v_jne_rel8,
     'push_imm': _v_push_imm,
+    'unlock_all_commu': _v_unlock_all_commu,
 }
 
 
@@ -364,7 +450,7 @@ def _site_bytes(data, r):
 def _fmt_hits(data, r, hits):
     s = r['site']
     return ['0x%X(站点 0x%X 字节 %s)' % (h, h + s['site_off'],
-                                        data[h + s['site_off']:h + s['site_off'] + s['site_len']].hex(' '))
+                                        _hex_bytes(data[h + s['site_off']:h + s['site_off'] + s['site_len']]))
             for h in hits]
 
 
@@ -373,10 +459,14 @@ def print_disasm(data, start, site_lo, site_hi, extra=40, indent='    '):
 
     start 取特征码命中起点，天然是指令边界，因此打印出的每条指令都与真实执行流对齐。
     """
+    if MD is None:
+        print('%s%08X  %s   <== 站点（无 capstone，显示原始字节）' % (
+            indent, site_lo, _hex_bytes(data[site_lo:site_hi])))
+        return
     for ins in disasm_from(data, start, site_hi + extra):
         mk = '   <== 站点' if site_lo <= ins.address < site_hi else ''
         print('%s%08X  %-20s %-8s %s%s' % (
-            indent, ins.address, ins.bytes.hex(' '), ins.mnemonic, ins.op_str, mk))
+            indent, ins.address, _hex_bytes(ins.bytes), ins.mnemonic, ins.op_str, mk))
 
 
 # ---------------------------------------------------------------- locate 子命令
@@ -391,17 +481,18 @@ def cmd_locate(path):
     print(' 大小 %d B   MD5 %s' % (len(data), md5(path)))
     print('=' * 68)
     results = locate_sites(data)
+    total = len(results)
     ok = 0
     for idx, r in enumerate(results, 1):
         s = r['site']
         print()
-        print('[%d/4] %-26s (%s)' % (idx, s['name'], s['cn']))
+        print('[%d/%d] %-26s (%s)' % (idx, total, s['name'], s['cn']))
         if r['state'] == 'PATCHABLE':
             ok += 1
             print('  状态  : 可打补丁  (原字节唯一命中)')
             print('  偏移  : 0x%X' % r['offset'])
             print('  站内  : %s   (期望原字节 %s)' % (
-                bytes(_site_bytes(data, r)).hex(' '), bytes(s['old']).hex(' ')))
+                _hex_bytes(_site_bytes(data, r)), _hex_bytes(s['old'])))
             print('  命中  : 原始模式 %d 处 / 已补丁模式 %d 处'
                   % (len(r['orig_hits']), len(r['new_hits'])))
             print('  校验  : 反汇编语义 OK')
@@ -412,7 +503,7 @@ def cmd_locate(path):
             print('  状态  : 已是补丁版  (补丁后字节唯一命中)')
             print('  偏移  : 0x%X' % r['offset'])
             print('  站内  : %s   (即补丁后字节 %s)' % (
-                bytes(_site_bytes(data, r)).hex(' '), bytes(s['new']).hex(' ')))
+                _hex_bytes(_site_bytes(data, r)), _hex_bytes(s['new'])))
             print('  命中  : 原始模式 %d 处 / 已补丁模式 %d 处'
                   % (len(r['orig_hits']), len(r['new_hits'])))
             print('  校验  : 反汇编语义 OK')
@@ -421,7 +512,7 @@ def cmd_locate(path):
         elif r['state'] == 'SEMANTIC_FAIL':
             print('  状态  : 语义校验失败（模式命中但反汇编形状不符，拒绝采信）')
             print('  偏移  : 0x%X' % r['offset'])
-            print('  站内  : %s' % bytes(_site_bytes(data, r)).hex(' '))
+            print('  站内  : %s' % _hex_bytes(_site_bytes(data, r)))
             print('  候选  : 原始 %s' % (_fmt_hits(data, r, r['orig_hits']) or '无'))
             print('         补丁后 %s' % (_fmt_hits(data, r, r['new_hits']) or '无'))
         elif r['state'] == 'NOT_FOUND':
@@ -433,10 +524,10 @@ def cmd_locate(path):
             print('         补丁后 %d 处 %s' % (len(r['new_hits']), _fmt_hits(data, r, r['new_hits'])))
     print()
     print('-' * 68)
-    print('汇总：%d/4 站点定位成功' % ok)
-    if ok != 4:
+    print('汇总：%d/%d 站点定位成功' % (ok, total))
+    if ok != total:
         print('存在未定位站点，补丁功能将被拒绝。')
-    return 0 if ok == 4 else 1
+    return 0 if ok == total else 1
 
 
 # ---------------------------------------------------------------- patch 子命令
@@ -455,6 +546,7 @@ def cmd_patch(path, out):
     print('=' * 68)
 
     results = locate_sites(orig)
+    total = len(results)
 
     # PE 完整性门：写出前先确认输入文件本身完整、且站点落在真实节区 raw 范围内。
     # 拦住「节表已越界的截断/损坏 PE」——这类文件站点可能仍能命中，但补丁写出去就是坏文件。
@@ -470,16 +562,19 @@ def cmd_patch(path, out):
         return 1
 
     problems = []
+    to_apply = []
     for r in results:
         s = r['site']
         if r['state'] == 'PATCHABLE':
             got = _site_bytes(orig, r)
             if got != s['old']:
                 problems.append('%s: 站内字节 %s != 期望 %s'
-                                % (s['name'], bytes(got).hex(' '), bytes(s['old']).hex(' ')))
+                                % (s['name'], _hex_bytes(got), _hex_bytes(s['old'])))
+            else:
+                to_apply.append(r)
             continue
         if r['state'] == 'PATCHED':
-            problems.append('%s: 已是补丁版（偏移 0x%X），无需重复处理' % (s['name'], r['offset']))
+            continue
         elif r['state'] == 'NOT_FOUND':
             problems.append('%s: 未命中（无法定位）' % s['name'])
         elif r['state'] == 'AMBIGUOUS':
@@ -488,32 +583,35 @@ def cmd_patch(path, out):
         else:  # SEMANTIC_FAIL
             problems.append('%s: 语义校验失败' % s['name'])
 
+    if not problems and not to_apply:
+        problems.append('全部 %d 个站点均已是补丁版，无需重复处理' % total)
+
     if problems:
         print()
-        print('!! 拒绝写出补丁文件：并非 4 个站点都「唯一命中且字节符合预期」')
+        print('!! 拒绝写出补丁文件：并非全部 %d 个站点都「唯一命中且字节符合预期」' % total)
         for p in problems:
             print('   - %s' % p)
         print()
         print('未修改任何文件。请人工确认该 DLL 版本后再处理。')
         return 1
 
-    # 应用
+    # 应用（跳过已打补丁的站点，仅写入待打补丁站点）
     patched = bytearray(orig)
     print()
     print('--- 逐站点应用 ---')
-    for r in results:
+    for r in to_apply:
         s = r['site']
         off = r['offset']
         print()
         print('%s (%s)  @ 0x%X' % (s['name'], s['cn'], off))
-        print('  字节  %s -> %s' % (bytes(orig[off:off + s['site_len']]).hex(' '),
-                                    bytes(s['new']).hex(' ')))
+        print('  字节  %s -> %s' % (_hex_bytes(orig[off:off + s['site_len']]),
+                                    _hex_bytes(s['new'])))
         patched[off:off + s['site_len']] = bytes(s['new'])
 
     # 零旁改核对
     diff = [i for i in range(len(orig)) if orig[i] != patched[i]]
     expect = set()
-    for r in results:
+    for r in to_apply:
         s = r['site']
         for k in range(s['site_len']):
             expect.add(r['offset'] + k)
@@ -545,7 +643,7 @@ def cmd_patch(path, out):
     # 打补丁前后反汇编对比
     print()
     print('--- 打补丁前后反汇编对比 ---')
-    for r in results:
+    for r in to_apply:
         s = r['site']
         off = r['offset']
         print()
@@ -560,7 +658,7 @@ def cmd_patch(path, out):
     print()
     print('自检：对输出文件再定位 -> %s' % states)
     if all(st == 'PATCHED' for st in states):
-        print('自检通过：4 个站点均为「已打补丁」形态。')
+        print('自检通过：%d 个站点均为「已打补丁」形态。' % total)
         return 0
     print('自检警告：输出文件定位结果异常，请人工复核。')
     return 1
@@ -570,7 +668,7 @@ def cmd_patch(path, out):
 USAGE = """ub_patcher.py - jubeat.dll 通用补丁器（反汇编 + 特征码重定位）
 
 用法:
-  ub_patcher.py locate --dll <jubeat.dll>               定位 4 个补丁站点（只读）
+  ub_patcher.py locate --dll <jubeat.dll>               定位全部补丁站点（只读）
   ub_patcher.py patch  --dll <jubeat.dll> [--out <文件>]  打补丁（默认 <dll>.patched）
   ub_patcher.py <jubeat.dll>                            拖放 DLL 上去 = locate
 """

@@ -50,6 +50,14 @@ try:
     import ub_font as FONT                 # 自带 CJK 字库（日文系统防方框）
 except Exception:                                        # noqa: BLE001
     FONT = None
+try:
+    import ub_commun_patch as CP           # 匹配表情全解锁补丁（纯标准库，32/64 位通用）
+except Exception:                                        # noqa: BLE001
+    CP = None
+try:
+    import ub_patcher as UP                # 通用 DLL 补丁定位/应用器
+except Exception:                                        # noqa: BLE001
+    UP = None
 
 #: 界面统一字体族名。
 #: 直接把族名写进每个控件，而不是依赖 ``font=("", N)`` 的"系统默认字体"——
@@ -702,6 +710,8 @@ class StoreGUI:
         m.add_cascade(label="文件", menu=fm)
 
         adv = tk.Menu(m, tearoff=0)
+        adv.add_command(label="游戏补丁管理…", command=self.open_game_patches)
+        adv.add_separator()
         adv.add_command(label="重新探测游戏目录", command=self.rediscover_game)
         adv.add_command(label="手动指定游戏目录…", command=self.choose_game_dir)
         adv.add_separator()
@@ -2215,11 +2225,11 @@ class StoreGUI:
                 "包里带了官方新版 %s。\n\n"
                 "它已释放到：\n  %s\n\n"
                 "游戏实际加载的是 contents\\jb_org.dll，而这个新版 DLL 是官方原版，\n"
-                "**DLL 补丁（跳过教程 / 计时器冻结等）会失效**（官方重编译后偏移全变）。\n\n"
+                "**DLL 补丁（跳过教程 / 计时器冻结 / 匹配表情全解锁等）会失效**（官方重编译后偏移全变）。\n\n"
                 "现在自动处理吗？\n"
                 "  1) 备份现有 jb_org.dll\n"
                 "  2) 核对新版的图集容量，再用新版覆盖\n"
-                "  3) 用特征码重新定位 4 个补丁站点并打补丁\n\n"
+                "  3) 用特征码重新定位全部 5 个补丁站点并打补丁\n\n"
                 "（仅在补丁站点全部唯一命中时才打补丁；\n"
                 "  若新版无法满足当前的图集容量，则保留当前游戏本体。）\n\n"
                 "⚠️ 不会碰 contents\\jubeat.dll（omnimix 挂载模块）。" % (rel, src)):
@@ -2462,6 +2472,338 @@ class StoreGUI:
             S.set_game_dir(p)
             self.refresh_game_dir()
             self.set_status("已指定游戏目录：%s" % p)
+
+    # ---- 游戏补丁管理（匹配表情全解锁等） ----
+    def _inspect_game_patch_state(self, game):
+        """后台线程汇总游戏本体 DLL、表情表与全部补丁站点状态。"""
+        found = CP.find_engine_dll(game)
+        commu = CP.read_commu_info(game)
+        all_sites = []
+        if found["found"] and UP is not None:
+            try:
+                with open(found["path"], "rb") as f:
+                    raw = f.read()
+                for r in UP.locate_sites(raw):
+                    s = r["site"]
+                    all_sites.append({
+                        "key": s["key"],
+                        "name": s["name"],
+                        "cn": s["cn"],
+                        "state": r["state"],
+                        "offset": r["offset"],
+                    })
+            except Exception:                            # noqa: BLE001
+                pass
+        return {"found": found, "commu": commu, "all_sites": all_sites}
+
+    def open_game_patches(self):
+        """打开「游戏补丁管理」窗口：管理「登录后自动解锁全部匹配表情」补丁并查看 DLL 状态。"""
+        if CP is None:
+            messagebox.showwarning("不可用", "当前运行环境缺少 ub_commun_patch 模块。")
+            return
+        game = self._require_game()
+        if not game:
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("游戏补丁管理")
+        win.configure(bg=C["bg"])
+        win.geometry("720x560")
+        win.minsize(640, 480)
+        win.transient(self.root)
+
+        state_holder = {"data": None, "busy": False}
+
+        # ---- 顶部信息卡 ----
+        head = tk.Frame(win, bg=C["bg2"], highlightbackground=C["border"], highlightthickness=1)
+        head.pack(fill="x", padx=14, pady=(14, 8))
+        tk.Label(head, text="游戏本体与补丁状态", bg=C["bg2"], fg=C["accent"],
+                 font=(UI_FONT, 12, "bold")).pack(anchor="w", padx=12, pady=(10, 4))
+        var_dll = tk.StringVar(value="正在检测游戏本体 DLL…")
+        var_meta = tk.StringVar(value="")
+        var_commu_stat = tk.StringVar(value="")
+        tk.Label(head, textvariable=var_dll, bg=C["bg2"], fg=C["fg"],
+                 font=(UI_FONT, 10)).pack(anchor="w", padx=12, pady=2)
+        tk.Label(head, textvariable=var_meta, bg=C["bg2"], fg=C["fg_dim"],
+                 font=(UI_FONT, 9)).pack(anchor="w", padx=12, pady=2)
+        tk.Label(head, textvariable=var_commu_stat, bg=C["bg2"], fg=C["accent2"],
+                 font=(UI_FONT, 9)).pack(anchor="w", padx=12, pady=(2, 10))
+
+        # ---- 核心操作卡：匹配表情全解锁 ----
+        card = tk.Frame(win, bg=C["bg2"], highlightbackground=C["border"], highlightthickness=1)
+        card.pack(fill="x", padx=14, pady=6)
+        tk.Label(card, text="匹配表情补丁：%s" % CP.PATCH_CN,
+                 bg=C["bg2"], fg=C["fg"],
+                 font=(UI_FONT, 11, "bold")).pack(anchor="w", padx=12, pady=(10, 4))
+        tk.Label(
+            card,
+            text="原版仅在登录后默认发放 id=1『こんにちは』（按键 2/5/9/13）。\n"
+                 "打上本补丁后，玩家刷卡登录或续币登录时会自动解锁 communication_info.xml\n"
+                 "中的全部匹配表情，并在结算时同步写回存档。写入前自动备份到 jb_backup 目录。",
+            bg=C["bg2"], fg=C["fg_dim"], justify="left", font=(UI_FONT, 9),
+        ).pack(anchor="w", padx=12, pady=(0, 6))
+
+        var_patch_status = tk.StringVar(value="状态：检测中…")
+        lbl_patch_status = tk.Label(card, textvariable=var_patch_status,
+                                    bg=C["bg2"], fg=C["warn"],
+                                    font=(UI_FONT, 10, "bold"))
+        lbl_patch_status.pack(anchor="w", padx=12, pady=(0, 8))
+
+        act = tk.Frame(card, bg=C["bg2"])
+        act.pack(fill="x", padx=12, pady=(0, 12))
+        btn_apply = ttk.Button(act, text="应用表情全解锁补丁", style="Accent.TButton",
+                               state="disabled")
+        btn_apply.pack(side="left", padx=(0, 8))
+        btn_revert = ttk.Button(act, text="还原表情补丁", style="Danger.TButton",
+                                state="disabled")
+        btn_revert.pack(side="left", padx=(0, 8))
+        btn_list = ttk.Button(act, text="查看匹配表情按键表", state="disabled")
+        btn_list.pack(side="left", padx=(0, 8))
+        btn_refresh = ttk.Button(act, text="刷新检测")
+        btn_refresh.pack(side="right")
+        btn_bak = ttk.Button(act, text="打开备份目录")
+        btn_bak.pack(side="right", padx=(0, 8))
+
+        # ---- 全部站点只读总览 ----
+        box = tk.Frame(win, bg=C["bg2"], highlightbackground=C["border"], highlightthickness=1)
+        box.pack(fill="both", expand=True, padx=14, pady=(6, 14))
+        tk.Label(box, text="当前 DLL 全部补丁站点总览", bg=C["bg2"], fg=C["fg"],
+                 font=(UI_FONT, 10, "bold")).pack(anchor="w", padx=12, pady=(10, 4))
+        txt_sites = tk.Text(box, height=9, bg=C["bg"], fg=C["fg"],
+                            relief="flat", font=(UI_FONT, 9), wrap="word")
+        txt_sites.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+        txt_sites.configure(state="disabled")
+
+        state_cn = {
+            "PATCHED": "已打补丁 ✅",
+            "PATCHABLE": "未打补丁（可应用）",
+            "NOT_FOUND": "未命中",
+            "AMBIGUOUS": "命中歧义（拒绝修改）",
+            "SEMANTIC_FAIL": "语义校验失败（拒绝修改）",
+            "INVALID_PE": "非有效 PE 文件",
+        }
+
+        def set_sites_text(lines):
+            txt_sites.configure(state="normal")
+            txt_sites.delete("1.0", "end")
+            txt_sites.insert("1.0", "\n".join(lines))
+            txt_sites.configure(state="disabled")
+
+        def render(res):
+            state_holder["data"] = res
+            state_holder["busy"] = False
+            found = res["found"]
+            commu = res["commu"]
+            if commu["exists"]:
+                var_commu_stat.set(
+                    "表情表：共 %d 个匹配表情（原版默认 %d 个，打补丁后登录后自动解锁其余 %d 个）"
+                    % (commu["total"], commu["default_count"], commu["locked_count"]))
+                btn_list.configure(state="normal")
+            else:
+                var_commu_stat.set("表情表：未找到 data/communication_info/communication_info.xml")
+                btn_list.configure(state="disabled")
+
+            if not found["found"]:
+                var_dll.set("未找到可识别的游戏本体 DLL（目录：%s）" % game)
+                var_meta.set("已自动跳过 omnimix 挂载模块；仅支持官方真实游戏本体 jb_org.dll / jubeat.dll。")
+                var_patch_status.set("状态：不可用（未定位到匹配表情解锁站点）")
+                lbl_patch_status.configure(fg=C["danger"])
+                btn_apply.configure(state="disabled")
+                btn_revert.configure(state="disabled")
+                lines = ["检查过的候选文件："]
+                if not found["checked"]:
+                    lines.append("  （游戏目录下未找到 jb_org.dll / jubeat.dll / modules/jubeat.dll）")
+                for c in found["checked"]:
+                    lines.append("  - %s (%d B) -> %s: %s" % (
+                        c["rel"], c["size"], state_cn.get(c["state"], c["state"]), c["detail"]))
+                set_sites_text(lines)
+                return
+
+            info = found["info"]
+            var_dll.set("目标本体：%s  （%s）" % (found["rel"], found["path"]))
+            var_meta.set("大小：%d B   MD5：%s   补丁偏移：0x%X (VA 0x%08X)" % (
+                info["size"], info["md5"], info["offset"], info["site_va"]))
+            st = info["state"]
+            var_patch_status.set("状态：%s" % state_cn.get(st, st))
+            if st == "PATCHED":
+                lbl_patch_status.configure(fg=C["accent2"])
+                btn_apply.configure(state="disabled")
+                btn_revert.configure(state="normal")
+            elif st == "PATCHABLE":
+                lbl_patch_status.configure(fg=C["warn"])
+                btn_apply.configure(state="normal")
+                btn_revert.configure(state="disabled")
+            else:
+                lbl_patch_status.configure(fg=C["danger"])
+                btn_apply.configure(state="disabled")
+                btn_revert.configure(state="disabled")
+
+            lines = []
+            if res["all_sites"]:
+                for idx, item in enumerate(res["all_sites"], 1):
+                    off_s = "0x%X" % item["offset"] if item["offset"] is not None else "-"
+                    lines.append("[%d/%d] %-16s  %-18s  偏移=%s" % (
+                        idx, len(res["all_sites"]), item["cn"],
+                        state_cn.get(item["state"], item["state"]), off_s))
+            else:
+                lines.append("· %s：%s（偏移 0x%X）" % (
+                    CP.PATCH_CN, state_cn.get(st, st), info["offset"]))
+            set_sites_text(lines)
+
+        def refresh():
+            if state_holder["busy"]:
+                return
+            state_holder["busy"] = True
+            var_patch_status.set("状态：正在检测…")
+            btn_apply.configure(state="disabled")
+            btn_revert.configure(state="disabled")
+
+            def err(e):
+                state_holder["busy"] = False
+                if win.winfo_exists():
+                    messagebox.showerror("检测失败", str(e), parent=win)
+
+            def done(res):
+                if win.winfo_exists():
+                    render(res)
+
+            self.async_.run(lambda: self._inspect_game_patch_state(game), done, err)
+
+        def do_apply():
+            data = state_holder["data"]
+            if not data or not data["found"]["found"] or state_holder["busy"]:
+                return
+            dll_path = data["found"]["path"]
+            info = data["found"]["info"]
+            if not messagebox.askyesno(
+                    "确认应用补丁",
+                    "将给以下游戏本体打上「%s」补丁：\n\n"
+                    "  文件：%s\n"
+                    "  偏移：0x%X（6 字节：0f 85 0b 00 00 00 → 90 90 90 90 90 90）\n\n"
+                    "写入前会自动备份原文件到 jb_backup 目录，是否继续？"
+                    % (CP.PATCH_CN, dll_path, info["offset"]),
+                    parent=win):
+                return
+            state_holder["busy"] = True
+            btn_apply.configure(state="disabled")
+            btn_revert.configure(state="disabled")
+            self.set_status("正在应用匹配表情全解锁补丁…")
+
+            def work():
+                return CP.apply_patch(dll_path)
+
+            def done(res):
+                state_holder["busy"] = False
+                self.set_status("已应用匹配表情全解锁补丁 ✅")
+                if win.winfo_exists():
+                    messagebox.showinfo(
+                        "补丁应用成功",
+                        "已成功应用「%s」。\n\n"
+                        "  目标：%s\n"
+                        "  偏移：0x%X\n"
+                        "  新 MD5：%s\n"
+                        "  备份：%s\n\n"
+                        "玩家下次登录后将自动解锁全部匹配表情。"
+                        % (CP.PATCH_CN, res["path"], res["after"]["offset"],
+                           res["after"]["md5"], res["backup"] or "（无需备份）"),
+                        parent=win)
+                    refresh()
+
+            def err(e):
+                state_holder["busy"] = False
+                self.set_status("应用表情补丁失败：%s" % e)
+                if win.winfo_exists():
+                    messagebox.showerror("应用补丁失败", str(e), parent=win)
+                    refresh()
+
+            self.async_.run(work, done, err)
+
+        def do_revert():
+            data = state_holder["data"]
+            if not data or not data["found"]["found"] or state_holder["busy"]:
+                return
+            dll_path = data["found"]["path"]
+            info = data["found"]["info"]
+            if not messagebox.askyesno(
+                    "确认还原补丁",
+                    "将还原以下游戏本体上的「%s」补丁：\n\n"
+                    "  文件：%s\n"
+                    "  偏移：0x%X（6 字节：90 90 90 90 90 90 → 0f 85 0b 00 00 00）\n\n"
+                    "还原前也会自动备份当前文件，是否继续？"
+                    % (CP.PATCH_CN, dll_path, info["offset"]),
+                    parent=win):
+                return
+            state_holder["busy"] = True
+            btn_apply.configure(state="disabled")
+            btn_revert.configure(state="disabled")
+            self.set_status("正在还原匹配表情补丁…")
+
+            def work():
+                return CP.revert_patch(dll_path)
+
+            def done(res):
+                state_holder["busy"] = False
+                self.set_status("已还原匹配表情补丁")
+                if win.winfo_exists():
+                    messagebox.showinfo(
+                        "补丁已还原",
+                        "已还原「%s」。\n\n"
+                        "  目标：%s\n"
+                        "  新 MD5：%s\n"
+                        "  备份：%s"
+                        % (CP.PATCH_CN, res["path"], res["after"]["md5"],
+                           res["backup"] or "（无需备份）"),
+                        parent=win)
+                    refresh()
+
+            def err(e):
+                state_holder["busy"] = False
+                self.set_status("还原表情补丁失败：%s" % e)
+                if win.winfo_exists():
+                    messagebox.showerror("还原补丁失败", str(e), parent=win)
+                    refresh()
+
+            self.async_.run(work, done, err)
+
+        def show_commu_table():
+            data = state_holder["data"]
+            if not data or not data["commu"]["exists"]:
+                return
+            pop = tk.Toplevel(win)
+            pop.title("匹配表情按键一览（communication_info.xml）")
+            pop.configure(bg=C["bg"])
+            pop.geometry("620x480")
+            pop.transient(win)
+            t = tk.Text(pop, bg=C["bg2"], fg=C["fg"], relief="flat",
+                        font=(UI_FONT, 10), wrap="none")
+            sb = ttk.Scrollbar(pop, orient="vertical", command=t.yview)
+            t.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y", pady=10, padx=(0, 10))
+            t.pack(fill="both", expand=True, padx=(10, 0), pady=10)
+            rows = ["ID  | 类型     | 按键组合（1-16 面板）            | 表情名称",
+                    "-" * 72]
+            for e in data["commu"]["entries"]:
+                tag = "默认开放" if e["type"] == 0 else "补丁解锁"
+                btns = ",".join(str(b) for b in e["buttons"])
+                rows.append("%2d  | %-6s | %-30s | %s" % (e["id"], tag, btns, e["name"]))
+            t.insert("1.0", "\n".join(rows))
+            t.configure(state="disabled")
+
+        def open_dll_backup_dir():
+            data = state_holder["data"]
+            base = (os.path.dirname(data["found"]["path"])
+                    if data and data["found"]["found"] else game)
+            bak = os.path.join(base, "jb_backup")
+            os.makedirs(bak, exist_ok=True)
+            self._open_path(bak)
+
+        btn_apply.configure(command=do_apply)
+        btn_revert.configure(command=do_revert)
+        btn_list.configure(command=show_commu_table)
+        btn_refresh.configure(command=refresh)
+        btn_bak.configure(command=open_dll_backup_dir)
+
+        refresh()
 
     # ---- 登录 ----
     def do_login(self):
@@ -2762,7 +3104,8 @@ def main(argv=None):
         print("=== 内部模块 ===")
         for mod, label in ((S, "ub_store"), (I, "ub_import"),
                            (UU, "ub_updater"), (U, "ub_update"),
-                           (FONT, "ub_font")):
+                           (FONT, "ub_font"), (CP, "ub_commun_patch"),
+                           (UP, "ub_patcher")):
             print("  %-12s %s" % (label, "OK" if mod is not None else "**缺失**"))
         # ub_chart 的 KBinXML 是否真的可用（这是安装谱面的必需项）
         try:
